@@ -2686,7 +2686,7 @@ public sealed class EpgScheduler : BackgroundService
     /// PRE_RECORD_EPG_INDEPENDENT_SCHEDULE_INVARIANT:
     /// - 定時EPG取得と録画前EPG確認は別責務であり、定時EPGの有効状態・時刻・結果で代替、省略、差し替えしない。
     /// - 対象は番組表予約・自動検索予約・キーワード予約。
-    /// - ユーザー明示チェーンはroot親だけを対象とし、子は親の確認結果から系列時間追従を受ける。
+    /// - 接続中の後続は録画セッションで自身の開始前確認を行い、独立workerは作らない。
     /// - 視聴用Tunerは使用しない。実行時に録画用Tunerの空きがなければ明示例外として実行しない。
     /// - 現在のTuner空きや同一局録画中といった再構築時点の一過性状態で、将来の確認予約を生成抑止しない。
     /// </summary>
@@ -2752,8 +2752,8 @@ public sealed class EpgScheduler : BackgroundService
         // Manual は番組表からの通常予約であり、録画前EPG確認の正式対象。
         // 無効(IsEnabled=false)と競合(IsConflicted=true)予約はEPG確認対象外
         // (録画されない予約のためにEPGセッションを発生させる意味がない)
-        var operationalChainChildren = reservationStore.GetOperationalChainPredecessors(
-            ini.UserChainRecordingEnabled, allocationRoute.GetActiveSharedCaptureChainRootIds()).Keys.ToHashSet();
+        var operationalChainChildren = reservationStore.GetPreRecordCoveredChainChildIds(
+            ini.UserChainRecordingEnabled, allocationRoute.GetActiveSharedCaptureChainRootIds());
         var staleCleanup = reservationStore.DeleteInvalidScheduledPreRecordEpgEntries(operationalChainChildren);
         if (staleCleanup.Deleted > 0)
         {
@@ -2766,8 +2766,8 @@ public sealed class EpgScheduler : BackgroundService
         var userScheduled = scheduledAll
             // SystemEpg/PreRecEpg自身は親候補にしない。Programは時刻枠録画であり対象外。
             // PRE_RECORD_EPG_CHAIN_ROOT_INVARIANT:
-            // ユーザー明示チェーンはroot親だけを対象にする。子は親の確認結果から系列時間追従を受け、
-            // 子ごとの独立確認workerを作らない。is_user_chainだけで除外するとroot親まで失うため、previous有無で判定する。
+            // 接続中の後続は録画中の受信データで自身の開始前確認を行う。
+            // 別workerは作らず、前段が利用不能なら独立PreRecへ戻す。
             .Where(r => (r.Source == ReservationSource.Manual || r.Source == ReservationSource.KeywordSearch || r.Source == ReservationSource.Keyword)
                      && !operationalChainChildren.Contains(r.Id)
                      && r.IsEnabled

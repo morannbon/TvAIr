@@ -1034,12 +1034,18 @@ public sealed class IniSettingsService
         Dictionary<string, string> dict)
     {
         var palettes = SettingsDefaults.CreateDefaultThemeGenrePalettes();
+        var savedSchemaVersion = GetInt(dict, "GenrePaletteSchemaVersion", 0);
         foreach (var key in palettes["light"].Keys.ToList())
         {
             if (dict.TryGetValue($"GenreColor_Light_{key}", out var lightRaw))
                 palettes["light"][key] = NormalizeGenreColor(lightRaw, palettes["light"][key]);
             if (dict.TryGetValue($"GenreColor_Dark_{key}", out var darkRaw))
-                palettes["dark"][key] = NormalizeGenreColor(darkRaw, palettes["dark"][key]);
+            {
+                var currentDefault = palettes["dark"][key];
+                var savedColor = NormalizeGenreColor(darkRaw, currentDefault);
+                palettes["dark"][key] = GenrePaletteMigration.MigrateDarkDefault(
+                    key, savedColor, savedSchemaVersion, currentDefault);
+            }
         }
         return palettes;
     }

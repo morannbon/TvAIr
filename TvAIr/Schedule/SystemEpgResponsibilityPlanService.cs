@@ -18,7 +18,7 @@ namespace TvAIr.Schedule;
 /// CONTRACT:
 /// - 表示上のSystem EPG責務は録画用優先度ごとに最大1件。GR / BSCSは独立に評価する。
 /// - PriorityNameは「ユーザーに見せる責務優先度」であり、PreRec実行時の物理Tuner固定ではない。
-///   実PreRec workerは従来どおり実行時に同一波の空き録画Tunerを選ぶ。
+///   実PreRec workerは安全に使える本録画の割当Tunerを優先し、利用不可なら同一波の空き録画Tunerを選ぶ。
 /// - 各放送波の判定順は①→②→③。
 ///   ①: 現在から3時間以内（または既に実行窓内）の通常PreRec候補を、各優先度の既存所有関係を維持しつつ空き枠へ割当する。
 ///   ②: その放送波に①が一件も無い場合だけ、有効予約リストの先頭1件だけを暫定PreRec候補にする。
@@ -97,8 +97,8 @@ public sealed class SystemEpgResponsibilityPlanService
     }
 
     private IReadOnlySet<int> GetOperationalChainChildIds()
-        => _store.GetOperationalChainPredecessors(_ini.UserChainRecordingEnabled,
-            _allocationRoute.GetActiveSharedCaptureChainRootIds()).Keys.ToHashSet();
+        => _store.GetPreRecordCoveredChainChildIds(_ini.UserChainRecordingEnabled,
+            _allocationRoute.GetActiveSharedCaptureChainRootIds());
 
     // All consumers (reservation list and wake planning included) read the last
     // committed logical owners. Reading must never allocate or delete an owner.

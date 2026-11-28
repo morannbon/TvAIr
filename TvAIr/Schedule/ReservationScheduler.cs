@@ -100,6 +100,7 @@ private readonly ReservationStore _store;
     private readonly ScheduledChainEditAdmission _chainEditAdmission;
     private int _chainRuntimeProtectionReady;
     private readonly ConcurrentDictionary<int, byte> _activePreRecordEpgEntries = new();
+    private readonly PreRecordTimeConfirmation _preRecordConfirmations = new();
     // PRE_REC_TIME_FOLLOW_EVIDENCE_INVARIANT:
     // PreRecで実際に観測した同一EventIdentityの時刻は、録画開始後に古いProgramGuide投影で巻き戻してはならない。
     // 予約ID単位で保持し、terminal到達後はpruneする。録画中Followはこの証拠より後ろへの延長だけを許可する。
@@ -194,15 +195,13 @@ private readonly ReservationStore _store;
     // その時間を使い切る権利ではない。本録画dueと他録画占有から逆算したhard deadlineを必ず優先する。
     private const int PreRecordEpgStopBeforeRecordingDueSeconds = 30;
     private const int PreRecordEpgMinimumProbeSeconds = 8;
-    // USER_CHAIN_PROTECTED_PATH: chain-root PreRecの保護上限。チェーン境界契約と一体で維持する。
-    private const int ProtectedUserChainPreRecordProbeCeilingSeconds = 90;
     private const int RecordingLaunchWaitForFreeTunerMs = 5000;
     // release_contract: 本番録画の直前と録画開始競合時は、同一放送波のEPG新規起動を共通ゲートで止める。
     private const int RecordingDueEpgSuppressBeforeAfterSec = 180;
     private const int RecordingTimelineEpgGateSafetySeconds = 320;
     // Tuner再利用可否はworker終了・デバイス解放・lease解放・occupancy generation更新の証拠で決定する。
     private const int ChainContinuousRetryUrgencyWindowSeconds = 10;
-    private const int TvAIrEpgRecStopTimeoutMs = 4_000;
+
     // 録画プロセスが生存していてもTSファイルが増えない状態を、予定終了まで放置しない。
     // 閾値は名前付き定義で管理し、録画開始直後・終了境界直前は誤検知を避ける。
     private const int RecordingFileGrowthInitialGraceSec = 180;
@@ -2129,7 +2128,8 @@ private readonly ReservationStore _store;
                     finalizationCompletion = session.WaitForFinalizationAttemptAsync();
                     await finalizationCompletion.ConfigureAwait(false);
                     _forceAllocationReevaluate = true;
-                    SafeManualStopLog("Scheduler", $"R{reservationId}", completionMessage);
+                    SafeManualStopLog("Scheduler", $"R{reservationId}", session.PendingStopRequest is null
+                        ? completionMessage : "録画停止要求を保持しています。Worker終了確認待ちです。");
                 }
                 catch (Exception ex)
                 {
@@ -2379,6 +2379,7 @@ private readonly ReservationStore _store;
 
         // 1b. 録画中セッションの終了チェック
         await CheckSessionEndsAsync(now);
+        ConfirmSharedChainPreRecords();
         RestoreActiveRecordingStatusesBeforeDecision(now, "tick_after_session_end");
 
         // 1c. 終了時刻と安全猶予を過ぎても非終端のまま残った予約を、runtime ownerの不在を確認して終端へ収束する。
@@ -2710,10 +2711,12 @@ private readonly ReservationStore _store;
             return null;
         }
 
-        if (parent.UserChainPreviousId is int predecessorId && IsChainContinuation(parent))
+        if (parent.UserChainPreviousId is int predecessorId
+            && _store.GetPreRecordCoveredChainChildIds(_ini.UserChainRecordingEnabled,
+                GetActiveSharedCaptureChainRootIds()).Contains(parent.Id))
         {
             _log.Add("PRE_REC_EPG_DUE_SCAN", $"R{epg.Id}",
-                $"result=SKIP reason=user_chain_child epg=R{epg.Id} parent=R{parent.Id} predecessor=R{predecessorId} action=use_chain_root_prerec_time_follow rule=pre_record_epg_chain_root_contract");
+                $"result=SKIP reason=user_chain_child epg=R{epg.Id} parent=R{parent.Id} predecessor=R{predecessorId} action=use_recording_session_pre_start_confirmation rule=pre_record_epg_chain_root_contract");
             TryCompletePreRecordEpgEntry(epg, "skip_user_chain_child");
             return null;
         }
@@ -2776,15 +2779,14 @@ private readonly ReservationStore _store;
         }
 
         // PRE_RECORD_EPG_RUNTIME_TUNER_INVARIANT:
-        // EPG確認はプリチューンを兼務しない。親予約の将来割当Tunerを子Intentへ投影せず、
-        // 実行時に同一放送波の空き録画Tunerを取得する。チェーンrootも同じ扱い。
+        // 実行時に安全に利用できる親予約の割当Tunerを優先する。
+        // 子Intentへ固定せず、利用不可なら同一放送波の別の空き録画Tunerへ回す。
         var configuredPreRecordMinutes = SettingsDefaults.ResolveEnabledEpgPreRecordMinutes(_ini.EpgPreRecordMinutes);
         var configuredAdmissionBudgetSeconds = configuredPreRecordMinutes * 60;
         // 設定値は「最早何分前から確認を開始できるか」の予算。ここでは上限秒数だけを計画し、
         // 実行時に録画dueとの残時間から1つのhard deadlineへ凍結する。target/terminal判定はEpgCaptureだけが行う。
-        var probeCeilingSeconds = IsOperationalChainSeriesOwner(parent)
-            ? Math.Max(PreRecordEpgMinimumProbeSeconds, Math.Min(ProtectedUserChainPreRecordProbeCeilingSeconds, maxAllowedSeconds))
-            : Math.Max(PreRecordEpgMinimumProbeSeconds, Math.Min(configuredAdmissionBudgetSeconds, maxAllowedSeconds));
+        var probeCeilingSeconds = Math.Max(PreRecordEpgMinimumProbeSeconds,
+            Math.Min(configuredAdmissionBudgetSeconds, maxAllowedSeconds));
         // PRE_RECORD_EPG_ADMISSION_CLAIM_SSOT:
         // ここでは候補の有無を先取り確定しない。実行Admission時に「安全候補選択 + TunerPool lease確保」を
         // 同一ステップで行い、選択後に別の波単位gate/再Acquireで覆さない。
@@ -2807,6 +2809,7 @@ private readonly ReservationStore _store;
         var parent = plan.Parent;
         var admissionLease = plan.RuntimeLease;
         var admissionLeaseHandedOff = false;
+        var advanceResponsibilityAfterFollow = false;
         try
         {
             // A queued launch has not started the worker yet. OFF cancels this
@@ -2844,7 +2847,8 @@ private readonly ReservationStore _store;
                 ExpectedStartTime: parent.StartTime,
                 ExpectedEndTime: parent.EndTime,
                 HardDeadline: hardDeadline,
-                RuntimeTunerName: plan.RuntimeTunerName);
+                RuntimeTunerName: plan.RuntimeTunerName)
+            { ProgramTitle = parent.Title ?? string.Empty, ServiceName = parent.ServiceName ?? string.Empty };
             var ct = schedulerToken;
 
             var status = _epgCapture.GetStatus();
@@ -2869,13 +2873,11 @@ private readonly ReservationStore _store;
                 $"epg=R{epg.Id} parent=R{parent.Id} group={plan.Group} admissionGroup={plan.AdmissionGroup} tuner={LogTextContract.TrimOrDash(plan.RuntimeTunerName)} recordingTuner={LogTextContract.TrimOrDash(parent.TunerName)} epgAction=time_follow_probe window={epg.StartTime:MM/dd HH:mm:ss}〜{epg.EndTime:MM/dd HH:mm:ss} plannedProbeCeilingSeconds={plan.ProbeCeilingSeconds} executionProbeSeconds={executionProbeSeconds} hardDeadline={hardDeadline:MM/dd HH:mm:ss.fff} configuredPreRecordMinutes={plan.ConfiguredPreRecordMinutes} dueStart={plan.DueStart:MM/dd HH:mm:ss} stopBeforeDueSeconds={PreRecordEpgStopBeforeRecordingDueSeconds} service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} nid={parent.NetworkId} tsid={parent.TransportStreamId} sid={parent.ServiceId} eventId={parent.EventId} lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
 
             _log.Add("PRE_REC_EPG_RUNTIME_PLAN", $"R{epg.Id}",
-                $"parent=R{parent.Id} service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} group={executionContract.TargetScope} runtimeTuner={LogTextContract.TrimOrDash(executionContract.RuntimeTunerName)} expectedNid={executionContract.NetworkId} expectedTsid={executionContract.TransportStreamId} expectedSid={executionContract.ServiceId} expectedEventId={(executionContract.EventId?.ToString() ?? "-")} hardDeadline={executionContract.HardDeadline:MM/dd HH:mm:ss.fff} identitySource=parent_recording_reservation contractOwner=ReservationScheduler downstreamOwner=single_contract_reference chainScope={(IsOperationalChainSeriesOwner(parent) ? "root" : "single")} policy=time_follow_probe_runtime_tuner_no_pretune rule=pre_record_epg_runtime_tuner_contract");
+                $"parent=R{parent.Id} service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} group={executionContract.TargetScope} runtimeTuner={LogTextContract.TrimOrDash(executionContract.RuntimeTunerName)} expectedNid={executionContract.NetworkId} expectedTsid={executionContract.TransportStreamId} expectedSid={executionContract.ServiceId} expectedEventId={(executionContract.EventId?.ToString() ?? "-")} hardDeadline={executionContract.HardDeadline:MM/dd HH:mm:ss.fff} identitySource=parent_recording_reservation contractOwner=ReservationScheduler downstreamOwner=single_contract_reference chainScope=single_programme policy=time_follow_probe_runtime_tuner_no_pretune rule=pre_record_epg_runtime_tuner_contract");
 
 
             // PRE_RECORD_EPG_INDEPENDENT_PROBE_CONTRACT:
-            // Chain root and non-chain PreRec both use the independent probe owner. The only protected
-            // chain difference is the established DB-backed series-follow input; normal EPG run/status
-            // state is never borrowed by PreRec.
+            // Every independent PreRec uses the same snapshot-only probe owner.
             if (admissionLease is null || !admissionLease.IsCurrent)
             {
                 var finalized = TryCompletePreRecordEpgEntry(epg, "admission_claim_lost_before_worker_launch");
@@ -2889,8 +2891,7 @@ private readonly ReservationStore _store;
             var result = await _epgCapture.RunIndependentPreRecordProbeAsync(
                 ct,
                 executionContract,
-                admissionLease,
-                preserveUserChainDbSeriesFollow: IsOperationalChainSeriesOwner(parent)).ConfigureAwait(false);
+                admissionLease).ConfigureAwait(false);
 
             // PRE_RECORD_EPG_SINGLE_ATTEMPT_INVARIANT:
             // 成功・失敗を問わず、この予定時刻でのworker/probe実行は一度だけで終了する。
@@ -2907,43 +2908,74 @@ private readonly ReservationStore _store;
                 return;
             }
 
-            var completed = TryCompletePreRecordEpgEntry(epg, "probe_finished_with_execution_evidence");
+            var completed = TryCompletePreRecordEpgEntry(epg, "probe_finished_with_execution_evidence", deferResponsibilityAdvance: true);
+            advanceResponsibilityAfterFollow = completed;
             var latestParent = _store.GetById(parent.Id) ?? parent;
-            if (!completed || !IsRecordableForPreRecordFollow(latestParent))
+            var coveredByPredecessor = _store.GetPreRecordCoveredChainChildIds(_ini.UserChainRecordingEnabled,
+                GetActiveSharedCaptureChainRootIds()).Contains(latestParent.Id);
+            if (!completed || !IsRecordableForPreRecordFollow(latestParent) || coveredByPredecessor)
             {
                 _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
-                    $"result=SKIP_AFTER_PROBE epg=R{epg.Id} parent=R{parent.Id} probe=completed reason={(completed ? "parent_not_recordable_after_probe" : "epg_state_changed_during_probe")} parentStatus={latestParent.Status} parentEnabled={latestParent.IsEnabled} parentConflicted={latestParent.IsConflicted} action=do_not_apply_time_follow service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=release_contract");
+                    $"result=SKIP_AFTER_PROBE epg=R{epg.Id} parent=R{parent.Id} probe=completed reason={(!completed ? "epg_state_changed_during_probe" : coveredByPredecessor ? "parent_covered_by_predecessor" : "parent_not_recordable_after_probe")} parentStatus={latestParent.Status} parentEnabled={latestParent.IsEnabled} parentConflicted={latestParent.IsConflicted} action=do_not_apply_time_follow service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=release_contract");
                 return;
             }
 
-            var followTargets = GetPreRecordTimeFollowTargets(latestParent);
-            RememberPreRecordTimeFollowEvidence(followTargets, result.PreRecordEvents);
-
-            IReadOnlyList<TimeFollowApplyResult> followResults;
-            if (result.PreRecordEvents.Count > 0)
-            {
-                // PRE_REC_OBSERVED_TIME_SINGLE_SOURCE_INVARIANT:
-                // 通常予約・明示チェーンとも、今回のPreRec workerが実際に観測したsnapshotを時刻追従の正本にする。
-                // ProgramGuide DBへ書き戻した値を再読込すると、古いDB-first投影へ巻き戻るため時刻正本には使わない。
-                followResults = _store.ApplyTimeFollowingDetailedFromObservedEvents(
-                    followTargets,
-                    result.PreRecordEvents,
-                    allowUserChainSeriesFollow: IsOperationalChainSeriesOwner(latestParent));
-                _log.Add("PRE_REC_EPG_FOLLOW_SOURCE", $"R{epg.Id}",
-                    $"result=OBSERVED_SNAPSHOT parent=R{latestParent.Id} observedEvents={result.PreRecordEvents.Count} dbReadForProbeResult=False chainScope={(IsOperationalChainSeriesOwner(latestParent) ? "root_series" : "single")} rule=pre_record_epg_probe_snapshot_contract");
-            }
+            var followResults = ApplyPreRecordObservation(latestParent, result.PreRecordEvents);
+            if (followResults.Any(r => r.Updated || r.Reason.StartsWith("UNCHANGED", StringComparison.Ordinal)))
+                CompletePreRecordTimeCheck(latestParent, followResults, "IndependentProbe");
             else
-            {
-                // probe snapshotを取得できずParseAndStoreだけ成功した場合は、DBのseries情報からチェーン判定を継続する。
-                followResults = _store.ApplyTimeFollowingDetailed(
-                    followTargets,
-                    _programEvents,
-                    allowUserChainSeriesFollow: IsOperationalChainSeriesOwner(latestParent));
-                _log.Add("PRE_REC_EPG_FOLLOW_SOURCE", $"R{epg.Id}",
-                    $"result=DB_FALLBACK_NO_OBSERVED_SNAPSHOT parent=R{latestParent.Id} observedEvents=0 chainScope={(IsOperationalChainSeriesOwner(latestParent) ? "root_series" : "single")} rule=pre_record_epg_probe_snapshot_contract");
-            }
-            LogPreRecordTimeFollow(epg, latestParent, followResults);
+                FailPreRecordTimeCheck(latestParent);
 
+            if (followResults.Any(x => x.Updated))
+            {
+                _allocationRoute.Run(new ReservationAllocationRouteRequest(
+                    Source: "ReservationScheduler",
+                    Action: "Reevaluate:PreRecTimeFollow",
+                    RunKeywordMatcher: false,
+                    SyncProgramRuleReservations: true,
+                    ReevaluateAllocations: true,
+                    RefreshPreRecordEpgEntries: false,
+                    RefreshWakeTask: true,
+                    EmitConflictLogs: true,
+                    ConflictLogCategory: "PRE_REC_EPG",
+                    ConflictLogTitle: "Conflict(PreRecTimeFollow)"));
+            }
+
+            var followUpdated = followResults.Count(x => x.Updated);
+            var followOutcome = followUpdated > 0 ? "UPDATED" : "NO_CHANGE_OR_NOT_FOUND";
+            _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
+                $"result={(result.Success ? "OK" : "FAIL")} epg=R{epg.Id} parent=R{parent.Id} probe=completed followOutcome={followOutcome} timeFollowUpdated={followUpdated} action=keep_or_update_parent_by_time_follow service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=release_contract");
+            if (!result.Success)
+                _userEvents.AddPreRecordEpgFailed(latestParent, PreRecordEpgFailureReason.ProbeFailed);
+        }
+        catch (OperationCanceledException)
+        {
+            var finalized = TryCompletePreRecordEpgEntry(epg, "scheduler_stop_cancelled_single_attempt");
+            _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
+                $"result=FINALIZED_WITHOUT_TIME_FOLLOW epg=R{epg.Id} parent=R{parent.Id} reason=scheduler_stop prerecEntryFinalized={finalized} action=keep_original_recording_time_no_retry service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=pre_record_epg_single_attempt_contract");
+        }
+        catch (Exception ex)
+        {
+            var finalized = TryCompletePreRecordEpgEntry(epg, "execution_exception_single_attempt");
+            _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
+                $"result=FINALIZED_WITHOUT_TIME_FOLLOW epg=R{epg.Id} parent=R{parent.Id} error={ex.GetType().Name}:{LogTextContract.TrimOrDash(ex.Message)} prerecEntryFinalized={finalized} action=keep_original_recording_time_no_retry service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=pre_record_epg_single_attempt_contract");
+            _userEvents.AddPreRecordEpgFailed(parent, PreRecordEpgFailureReason.ExecutionFailed);
+        }
+        finally
+        {
+            if (!admissionLeaseHandedOff && admissionLease is not null)
+            {
+                try { admissionLease.Dispose(); } catch { }
+            }
+            if (advanceResponsibilityAfterFollow)
+                AdvanceSystemEpgResponsibilityAfterPreRecordTerminal(epg, "probe_follow_settled");
+            _activePreRecordEpgEntries.TryRemove(epg.Id, out _);
+        }
+    }
+
+
+    private void PromotePreRecordTimeResults(IReadOnlyList<TimeFollowApplyResult> followResults)
+    {
             // PRE_REC_PROGRAM_GUIDE_TIME_PROMOTION_INVARIANT:
             // PreRecの短時間probeを通常EPG取得へ昇格させず、今回追従に採用した既存EventIdentityの時刻だけを
             // Host共通ProgramGuide正本へ反映する。これによりDB projection revisionと既存ProgramGuideUpdatedで
@@ -2990,78 +3022,6 @@ private readonly ReservationStore _store;
                 }
             }
 
-            if (followResults.Any(x => x.Updated))
-            {
-                _allocationRoute.Run(new ReservationAllocationRouteRequest(
-                    Source: "ReservationScheduler",
-                    Action: "Reevaluate:PreRecTimeFollow",
-                    RunKeywordMatcher: false,
-                    SyncProgramRuleReservations: true,
-                    ReevaluateAllocations: true,
-                    RefreshPreRecordEpgEntries: false,
-                    RefreshWakeTask: true,
-                    EmitConflictLogs: true,
-                    ConflictLogCategory: "PRE_REC_EPG",
-                    ConflictLogTitle: "Conflict(PreRecTimeFollow)"));
-            }
-
-            var followUpdated = followResults.Count(x => x.Updated);
-            var followOutcome = followUpdated > 0 ? "UPDATED" : "NO_CHANGE_OR_NOT_FOUND";
-            _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
-                $"result={(result.Success ? "OK" : "FAIL")} epg=R{epg.Id} parent=R{parent.Id} probe=completed followOutcome={followOutcome} timeFollowUpdated={followUpdated} action=keep_or_update_parent_by_time_follow service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=release_contract");
-            if (!result.Success)
-                _userEvents.AddPreRecordEpgFailed(latestParent, PreRecordEpgFailureReason.ProbeFailed);
-        }
-        catch (OperationCanceledException)
-        {
-            var finalized = TryCompletePreRecordEpgEntry(epg, "scheduler_stop_cancelled_single_attempt");
-            _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
-                $"result=FINALIZED_WITHOUT_TIME_FOLLOW epg=R{epg.Id} parent=R{parent.Id} reason=scheduler_stop prerecEntryFinalized={finalized} action=keep_original_recording_time_no_retry service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=pre_record_epg_single_attempt_contract");
-        }
-        catch (Exception ex)
-        {
-            var finalized = TryCompletePreRecordEpgEntry(epg, "execution_exception_single_attempt");
-            _log.Add("PRE_REC_EPG_RESULT", $"R{epg.Id}",
-                $"result=FINALIZED_WITHOUT_TIME_FOLLOW epg=R{epg.Id} parent=R{parent.Id} error={ex.GetType().Name}:{LogTextContract.TrimOrDash(ex.Message)} prerecEntryFinalized={finalized} action=keep_original_recording_time_no_retry service={LogTextContract.TrimOrDash(parent.ServiceName)} title={ReservationDisplayTitle(parent.Title)} rule=pre_record_epg_single_attempt_contract");
-            _userEvents.AddPreRecordEpgFailed(parent, PreRecordEpgFailureReason.ExecutionFailed);
-        }
-        finally
-        {
-            if (!admissionLeaseHandedOff && admissionLease is not null)
-            {
-                try { admissionLease.Dispose(); } catch { }
-            }
-            _activePreRecordEpgEntries.TryRemove(epg.Id, out _);
-        }
-    }
-
-
-    private IReadOnlyList<Reservation> GetPreRecordTimeFollowTargets(Reservation parent)
-    {
-        if (!ChainReservationContract.IsOperationalRoot(_ini.UserChainRecordingEnabled,
-                parent.UserChainRootId ?? parent.Id, GetActiveSharedCaptureChainRootIds()))
-            return new[] { parent };
-
-        // PRE_RECORD_EPG_CHAIN_SERIES_FOLLOW_INVARIANT:
-        // EPG取得ownerはroot親1件だけ。取得済みの同一サービスEPGスナップショットを、
-        // root親と未開始の子へ各EventIdentityで適用する。子ごとのworker/Tuner取得は行わない。
-        var rootId = parent.UserChainRootId ?? parent.Id;
-        var targets = _store.GetAll()
-            .Where(x => x.IsUserChain
-                && (x.Id == rootId || x.UserChainRootId == rootId)
-                && x.Status == ReservationStatus.Scheduled
-                && x.IsEnabled
-                && IsSameServiceIdentity(parent, x))
-            .OrderBy(x => x.StartTime)
-            .ThenBy(x => x.Id)
-            .ToList();
-
-        if (targets.All(x => x.Id != parent.Id))
-            targets.Insert(0, parent);
-
-        _log.Add("PRE_REC_EPG_CHAIN_FOLLOW_TARGETS", $"R{parent.Id}",
-            $"result=RESOLVED root=R{rootId} owner=R{parent.Id} count={targets.Count} targets=[{string.Join(',', targets.Select(x => $"R{x.Id}"))}] source=single_parent_prerec_snapshot childWorkers=0 extraTunerLease=0 rule=pre_record_epg_chain_root_contract");
-        return targets;
     }
 
     private TunerLease? SelectAndClaimPreRecordRuntimeTuner(string group, DateTime probeEnd, Reservation parent, ISet<string>? excludedTuners = null)
@@ -3094,7 +3054,8 @@ private readonly ReservationStore _store;
                 return new { Slot = slot, NextDue = nextDue };
             })
             .Where(x => x.NextDue >= probeEnd)
-            .OrderByDescending(x => x.NextDue)
+            .OrderByDescending(x => string.Equals(x.Slot.Name, parent.TunerName, StringComparison.OrdinalIgnoreCase))
+            .ThenByDescending(x => x.NextDue)
             .ThenBy(x => x.Slot.SlotIndex)
             .ToList();
 
@@ -3115,7 +3076,7 @@ private readonly ReservationStore _store;
         _log.Add("PRE_REC_EPG_RUNTIME_TUNER", $"R{parent.Id}",
             $"result={(claimed is null ? "NONE" : "CLAIMED")} group={normalizedGroup} selected={(claimed?.Name ?? "-")} probeEnd={probeEnd:MM/dd HH:mm:ss} " +
             $"safeCandidates=[{string.Join(',', candidates.Select(x => $"{x.Slot.Name}:nextDue={(x.NextDue == DateTime.MaxValue ? "none" : x.NextDue.ToString("HH:mm:ss"))}"))}] " +
-            $"recordingAssignedTuner={LogTextContract.TrimOrDash(parent.TunerName)} excluded=[{(excludedTuners is null ? "-" : string.Join(',', excludedTuners))}] " +
+            $"recordingAssignedTuner={LogTextContract.TrimOrDash(parent.TunerName)} preference=recording_assigned_then_safe_fallback excluded=[{(excludedTuners is null ? "-" : string.Join(',', excludedTuners))}] " +
             $"leaseId={(claimed is null ? "-" : claimed.PoolLeaseId)} generation={(claimed is null ? 0 : claimed.OccupancyGeneration)} selection=select_and_claim_single_owner rule=pre_record_epg_admission_claim_ssot");
         return claimed;
     }
@@ -3149,7 +3110,7 @@ private readonly ReservationStore _store;
             || epgCreated > epgEntry.StartTime.AddSeconds(5);
     }
 
-    private bool TryCompletePreRecordEpgEntry(Reservation epgEntry, string reason)
+    private bool TryCompletePreRecordEpgEntry(Reservation epgEntry, string reason, bool deferResponsibilityAdvance = false)
     {
         var current = _store.GetById(epgEntry.Id);
         if (current is null)
@@ -3179,7 +3140,7 @@ private readonly ReservationStore _store;
             latestForComplete.Id, latestForComplete.DataVersion, ReservationStatus.Completed, "pre_record_epg_complete");
         if (complete.Applied)
         {
-            AdvanceSystemEpgResponsibilityAfterPreRecordTerminal(epgEntry, reason);
+            if (!deferResponsibilityAdvance) AdvanceSystemEpgResponsibilityAfterPreRecordTerminal(epgEntry, reason);
             return true;
         }
 
@@ -3193,7 +3154,7 @@ private readonly ReservationStore _store;
                 retryCurrent.Id, retryCurrent.DataVersion, ReservationStatus.Completed, "pre_record_epg_complete_cas_convergence");
             if (retry.Applied)
             {
-                AdvanceSystemEpgResponsibilityAfterPreRecordTerminal(epgEntry, reason);
+                if (!deferResponsibilityAdvance) AdvanceSystemEpgResponsibilityAfterPreRecordTerminal(epgEntry, reason);
                 return true;
             }
 
@@ -3243,31 +3204,115 @@ private readonly ReservationStore _store;
             && !parent.IsConflicted;
     }
 
-    private void LogPreRecordTimeFollow(Reservation epgEntry, Reservation parent, IReadOnlyList<TimeFollowApplyResult> results)
+    private void CompletePreRecordTimeCheck(Reservation target, IReadOnlyList<TimeFollowApplyResult> results, string source)
     {
-        var updated = results.Count(x => x.Updated);
-        _log.Add("EPG_SCHEDULER", "TimeFollowSummary",
-            $"source=PreRecEpg target=R{parent.Id} epg=R{epgEntry.Id} inspected={results.Count} updated={updated} rule=release_contract");
+        var ownResults = results.Where(r => r.ReservationId == target.Id).ToArray();
+        PromotePreRecordTimeResults(ownResults);
+        LogPreRecordTimeFollow(target, ownResults, source);
+    }
 
-        foreach (var r in results)
+    private void FailPreRecordTimeCheck(Reservation target)
+        => _preRecordConfirmations.PublishFailure(target.Id, () =>
+            _userEvents.AddPreRecordEpgFailed(target, PreRecordEpgFailureReason.ProbeFailed));
+    private void LogPreRecordTimeFollow(Reservation parent, IReadOnlyList<TimeFollowApplyResult> results, string source)
+    {
+        foreach (var result in results)
         {
-            _log.Add("EPG_SCHEDULER", r.Updated ? "TimeFollowUpdated" : "TimeFollowNoChange",
-                $"source=PreRecEpg parent=R{r.ReservationId} epg=R{epgEntry.Id} result={(r.Updated ? "UPDATED" : "NO_CHANGE")} reason={r.Reason} service={LogTextContract.TrimOrDash(r.ServiceName)} title={ReservationDisplayTitle(r.Title)} old={r.OldStart:MM/dd HH:mm:ss}〜{r.OldEnd:MM/dd HH:mm:ss} new={(r.NewStart.HasValue ? r.NewStart.Value.ToString("MM/dd HH:mm:ss") : "-")}〜{(r.NewEnd.HasValue ? r.NewEnd.Value.ToString("MM/dd HH:mm:ss") : "-")} rule=release_contract");
-            var latest = _store.GetById(r.ReservationId);
-            if (latest is null)
-                continue;
-
-            if (r.Updated && r.NewStart.HasValue && r.NewEnd.HasValue)
+            var latest = _store.GetById(result.ReservationId);
+            if (result.ReservationId != parent.Id || latest is null || !PreRecordTimeConfirmation.IsPending(latest)
+                || latest.Status != ReservationStatus.Scheduled
+                || result.NewStart != latest.StartTime || result.NewEnd != latest.EndTime
+                || !PreRecordTimeConfirmation.IsDue(parent, _ini.EpgPreRecordMinutes,
+                    _broadcastTimeReference.GetEffectivePreRecordNow(DateTime.Now, out _))) continue;
+            _preRecordConfirmations.Publish(result, () =>
             {
-                _userEvents.AddTimeFollowUpdated(latest, r.OldStart, r.OldEnd, r.NewStart.Value, r.NewEnd.Value);
-            }
-            else
-            {
-                _userEvents.AddPreRecordEpgCheckedNoChange(latest);
-            }
+                if (result.Updated && result.NewStart is DateTime start && result.NewEnd is DateTime end)
+                    _userEvents.AddTimeFollowUpdated(latest, result.OldStart, result.OldEnd, start, end);
+                else
+                    _userEvents.AddPreRecordEpgCheckedNoChange(latest);
+                _log.Add("PRE_REC_TIME_CONFIRMATION", $"R{parent.Id}",
+                    $"result=COMPLETED source={source} service={latest.ServiceName} title={latest.Title} start={latest.StartTime:O} end={latest.EndTime:O} rule=pre_record_time_confirmation_contract");
+            });
         }
     }
 
+    private IReadOnlyList<TimeFollowApplyResult> ApplyPreRecordObservation(Reservation parent,
+        IReadOnlyList<EpgEvent> observed, RecordingSession? activeOwner = null)
+    {
+        var ev = PreRecordTimeConfirmation.SelectObservation(parent, observed);
+        if (ev is null) return Array.Empty<TimeFollowApplyResult>();
+        IReadOnlyList<TimeFollowApplyResult> results;
+        if (activeOwner is null)
+            results = _store.ApplyTimeFollowingDetailedFromObservedEvents(new[] { parent }, new[] { ev },
+                allowUserChainSeriesFollow: true, automaticChainRepartition: _ini.AutomaticChainRecordingEnabled);
+        else
+        {
+            var owner = _store.GetById(activeOwner.ReservationId);
+            if (owner is null) return Array.Empty<TimeFollowApplyResult>();
+            var expected = ObservedTimeComponent(owner);
+            if (!expected.Any(r => r.Id == parent.Id && r.DataVersion == parent.DataVersion))
+                return Array.Empty<TimeFollowApplyResult>();
+            var command = new ObservedChainTimeCommand(expected, new[] { ev }, owner.Id);
+            _allocationRoute.Run(new ReservationAllocationRouteRequest("PreRecordConfirmation", "ObservedProgrammeTimes",
+                SyncProgramRuleReservations:false, ReevaluateAllocations:false, RefreshWakeTask:false,
+                WakeRefreshMode:ReservationAllocationWakeRefreshMode.BoundedCoalesce, TopologyCommands:new[]{command}));
+            if (command.Applied != true || !command.Published) return Array.Empty<TimeFollowApplyResult>();
+            var after = _store.GetById(parent.Id);
+            if (after is null || after.StartTime != ev.Start || after.EndTime != ev.End)
+                return Array.Empty<TimeFollowApplyResult>();
+            var changed = parent.StartTime != after.StartTime || parent.EndTime != after.EndTime;
+            results = new[] { new TimeFollowApplyResult(parent.Id, after.ServiceName, after.Title, changed,
+                changed ? "UPDATED" : "UNCHANGED", parent.StartTime, parent.EndTime, after.StartTime, after.EndTime,
+                after.NetworkId, after.TransportStreamId, after.ServiceId, after.EventId) };
+        }
+        if (results.Any(r => r.Updated || r.Reason.StartsWith("UNCHANGED", StringComparison.Ordinal)))
+            RememberPreRecordTimeFollowEvidence(new[] { parent }, new[] { ev });
+        return results;
+    }
+
+    private void ConfirmSharedChainPreRecords()
+    {
+        var systemNow = DateTime.Now;
+        var now = _broadcastTimeReference.GetEffectivePreRecordNow(systemNow, out _);
+        var pending = _store.GetByStatus(ReservationStatus.Scheduled).Concat(_store.GetByStatus(ReservationStatus.Starting))
+            .Where(r => r.IsEnabled).Select(r => r.Id).ToHashSet();
+        _preRecordConfirmations.Prune(pending);
+        if (_ini.EpgPreRecordMinutes <= 0) return;
+        List<RecordingSession> sessions;
+        lock (_sessionGate) sessions = _activeSessions.Values.Where(s => s.IsRecordingCommitted && s.IsSharedChainCapture).ToList();
+        var links = _store.GetOperationalChainPredecessors(_ini.UserChainRecordingEnabled, GetActiveSharedCaptureChainRootIds());
+        foreach (var session in sessions)
+        {
+            try
+            {
+                var owner = _store.GetById(session.ReservationId);
+                if (owner is null || !IsOwnedRecordingWorkerAlive(session)) continue;
+                var due = ObservedTimeComponent(owner).Where(r => r.Id != owner.Id && links.ContainsKey(r.Id)
+                    && !_preRecordConfirmations.IsSettled(r.Id) && PreRecordTimeConfirmation.IsPending(r)
+                    && now >= r.StartTime.AddMinutes(-_ini.EpgPreRecordMinutes)).ToArray();
+                if (due.Length == 0) continue;
+                var (present, following) = ReadRecordingPfSections(session);
+                foreach (var target in due)
+                {
+                    if (target.Status == ReservationStatus.Starting || now >= target.StartTime.AddSeconds(-_ini.PreStartMarginSeconds))
+                    {
+                        FailPreRecordTimeCheck(target);
+                        continue;
+                    }
+                    var observation = PreRecordTimeConfirmation.FromLiveSection(target, following, _ini.EpgPreRecordMinutes, now, systemNow)
+                        ?? PreRecordTimeConfirmation.FromLiveSection(target, present, _ini.EpgPreRecordMinutes, now, systemNow);
+                    if (observation is null) continue;
+                    var results = ApplyPreRecordObservation(target, new[] { observation }, session);
+                    CompletePreRecordTimeCheck(target, results, "RecordingSession");
+                }
+            }
+            catch (Exception ex)
+            {
+                _log.Add("PRE_REC_TIME_CONFIRMATION", $"R{session.ReservationId}",
+                    $"result=PENDING error={ex.GetType().Name} action=retry_while_before_start recordingImpact=none rule=pre_record_time_confirmation_contract");
+            }
+        }
+    }
     // ─── 録画開始 ────────────────────────────────────────────────
 
 
@@ -4613,7 +4658,8 @@ private readonly ReservationStore _store;
                 }
 
                 var segmentResultPath = Path.Combine(workDir, $"record_chain_segment_result_R{segmentReservation.Id}_{stamp}_{Guid.NewGuid():N}.json");
-                var segmentRuntimeStatsPath = Path.Combine(workDir, $"record_chain_segment_runtime_R{segmentReservation.Id}_{stamp}_{Guid.NewGuid():N}.jsonl");
+                var segmentRuntimeStatsPath = index == 0 ? runtimeStatsPath
+                    : Path.Combine(workDir, $"record_chain_segment_runtime_R{segmentReservation.Id}_{stamp}_{Guid.NewGuid():N}.jsonl");
                 var openAt = index == 0
                     ? now
                     : segmentReservation.StartTime.AddSeconds(-_ini.PreStartMarginSeconds);
@@ -5562,19 +5608,6 @@ private readonly ReservationStore _store;
     }
 
 
-    private DateTime ResolveChainPlannedEndForRecordingFollow(Reservation r, DateTime singleProgramPlannedEnd, DateTime currentSessionPlannedEnd)
-    {
-        // RecordingFollowは論理segment終端だけを更新する。後続の存在を理由にPlannedEndTimeを末尾まで延長せず、
-        // shared physical captureの寿命はcanonical chain controlから別途再計算してsession/lease/workerへ同期する。
-        if (HasEnabledChainSuccessor(r))
-        {
-            _log.Add("REC_FOLLOW_CHAIN_PLANNED_END", $"R{r.Id}",
-                $"result=BASE_ONLY singleProgramPlannedEnd={singleProgramPlannedEnd:MM/dd HH:mm:ss} currentSessionPlannedEnd={currentSessionPlannedEnd:MM/dd HH:mm:ss} " +
-                $"reason=logical_segment_follow_does_not_replace_physical_capture_lifetime commonRoute=ALLOC_ROUTE/TUNER_ALLOC rule=release_contract");
-        }
-        return singleProgramPlannedEnd;
-    }
-
     private bool HasEnabledChainSuccessor(Reservation r)
     {
         try
@@ -6054,18 +6087,28 @@ private readonly ReservationStore _store;
     }
 
     /// <summary>
-    /// 保存トポロジーとは別に、すでにactive physical captureへ参加した予約IDを返す。
-    /// Reservation statusだけではworkerがpre-marginでSinkを開いた直後の短い競合窓を表せないため、
-    /// active chain controlのOpenAtもruntime正本として継ぎ目へ渡す。
+    /// 生存中の物理captureと、現在ownerの保存チェーンを同じ実行範囲へ投影する。
+    /// 時刻追従で保存rootが変わっても、設定OFFで収録中の後続を切り離さない。
     /// </summary>
     public IReadOnlySet<int> GetActiveSharedCaptureChainRootIds()
     {
+        (int PhysicalRoot, int Owner)[] active;
         lock (_sessionGate)
-            return _activeSessions.Values
+            active = _activeSessions.Values
                 .Where(x => x.IsRecordingCommitted && x.IsSharedChainCapture
                     && x.SharedCaptureRootReservationId.HasValue)
-                .Select(x => x.SharedCaptureRootReservationId!.Value)
-                .ToHashSet();
+                .Select(x => (x.SharedCaptureRootReservationId!.Value, x.ReservationId)).ToArray();
+        var roots = active.Select(x => x.PhysicalRoot).ToHashSet();
+        // Physical capture identity is immutable. Observed-time rebase may change the
+        // current owner's stored root; every consumer must retain that live component
+        // after settings OFF without admitting unrelated scheduled chains.
+        foreach (var owner in active)
+        {
+            var reservation = _store.GetById(owner.Owner);
+            if (reservation is not null)
+                roots.Add(reservation.UserChainRootId ?? reservation.Id);
+        }
+        return roots;
     }
 
     public IReadOnlySet<int> GetRuntimeAttachedChainReservationIds(DateTime now)
@@ -7088,6 +7131,7 @@ private readonly ReservationStore _store;
         DateTime now,
         CancellationToken ct)
     {
+            if (session.PendingStopRequest is not null) return;
             if (!await ResumePendingContinuousChainResultsAsync(session, successorOf, now, ct).ConfigureAwait(false)) return;
             if (!successorOf.TryGetValue(session.ReservationId, out var successorId)) return;
 
@@ -7542,6 +7586,7 @@ private readonly ReservationStore _store;
         foreach (var session in active)
         {
             // 通常停止境界では StopSessionAsync が正本。境界付近をここで失敗扱いしない。
+            if (session.PendingStopRequest is not null) continue;
             if (now >= session.PlannedEndTime.AddSeconds(-30))
                 continue;
 
@@ -7665,10 +7710,7 @@ private readonly ReservationStore _store;
 
         try
         {
-            var lines = File.ReadLines(progressPath)
-                .Where(x => !string.IsNullOrWhiteSpace(x))
-                .TakeLast(64)
-                .Reverse();
+            var lines = JsonlTailReader.Read(progressPath, 64).Reverse();
 
             foreach (var line in lines)
             {
@@ -7821,8 +7863,8 @@ private readonly ReservationStore _store;
 
         session.MarkRecordingFileStallStopRequested();
 
-        var stopped = await TryStopTvAIrEpgRecProcessAsync(session, session.ReservationId, TvAIrEpgRecStopTimeoutMs).ConfigureAwait(false);
-        if (!stopped && IsOwnedRecordingWorkerAlive(session))
+        var stopped = await TryStopTvAIrEpgRecProcessAsync(session, session.ReservationId).ConfigureAwait(false);
+        if (stopped != RecordingWorkerStopOutcome.Exited && IsOwnedRecordingWorkerAlive(session))
         {
             _log.Add("REC_STARTUP_ZERO_BYTE_RECOVERY", $"R{session.ReservationId}",
                 $"result=FALLBACK action=kill_stuck_worker attempt={attempt} pid={session.ProcessId} reason=stop_signal_timeout rule=release_contract");
@@ -8001,9 +8043,7 @@ private readonly ReservationStore _store;
             }
 
             var singleProgramFollowedEnd = ResolveRecordingExecutionEnd(session,r,ev.End.AddSeconds(session.PostEndMarginSeconds));
-            var followedEnd = session.IsSharedChainCapture
-                ? singleProgramFollowedEnd
-                : ResolveChainPlannedEndForRecordingFollow(r, singleProgramFollowedEnd, session.PlannedEndTime);
+            var followedEnd = singleProgramFollowedEnd;
             var progressDecision = EvaluateRecordingProgress(session, r, now);
             var livePresentStopHoldCandidate = progressDecision.Hold;
             var chainPlannedEndPreserved = followedEnd > singleProgramFollowedEnd;
@@ -8055,77 +8095,9 @@ private readonly ReservationStore _store;
                 continue;
             }
 
-            if (startChanged || endChanged)
-            {
-                var directSuccessors = GetScheduledDirectChainSuccessors(r);
-                if (directSuccessors.Count > 1)
-                {
-                    // CHAIN_FOLLOW_DIRECT_SUCCESSOR_UNIQUENESS_INVARIANT:
-                    // 直接後続が複数ある壊れたチェーンを先頭1件だけ更新してはならない。
-                    // 境界を推測せず前段だけ更新し、チェーン構造不整合を監査ログへ明示する。
-                    var predecessorOnlyUpdated = _store.TryUpdateRecordingFollowTimeCas(
-                        r.Id, r.DataVersion, effectiveNewStart, ev.End);
-                    _log.Add("REC_FOLLOW_CHAIN_BOUNDARY", $"R{r.Id}",
-                        $"result={(predecessorOnlyUpdated ? "REJECTED_SUCCESSOR_STRUCTURE_PREDECESSOR_UPDATED_CAS" : "REJECTED_PREDECESSOR_CAS")} reason=multiple_direct_successors successorIds={string.Join(',', directSuccessors.Select(x => $"R{x.Id}"))} " +
-                        $"followedBoundary={ev.End:MM/dd HH:mm:ss} action={(predecessorOnlyUpdated ? "keep_successor_times" : "abort_stale_follow_snapshot")} rule=chain_follow_boundary_contract");
-                    if (!predecessorOnlyUpdated)
-                        continue;
-                }
-                else if (directSuccessors.Count == 1)
-                {
-                    // CHAIN_FOLLOW_FUTURE_SERIES_INVARIANT:
-                    // 録画中の前段Endが正式EITで動いた時、短い直接後続を跨いでも境界更新を拒否しない。
-                    // 未開始の線形チェーン未来側は、前段Endの実deltaだけStart/Endを同量移動して番組尺と連続性を保つ。
-                    // その直後にFollowScheduledChainMembersFromActiveSessionで各member自身の最新EventIdentity/EITを再評価し、
-                    // 実観測時刻が存在すれば暫定delta投影より実観測を優先して収束させる。
-                    var successorSeries = GetScheduledLinearChainSuccessorSeries(r);
-                    if (successorSeries.Count == 0)
-                    {
-                        _log.Add("REC_FOLLOW_CHAIN_BOUNDARY", $"R{r.Id}",
-                            $"result=REJECTED_SERIES_SNAPSHOT reason=direct_successor_not_resolved followedBoundary={ev.End:MM/dd HH:mm:ss} " +
-                            $"action=abort_before_session_and_allocation_update rule=chain_follow_boundary_contract");
-                        continue;
-                    }
-
-                    var boundaryDelta = ev.End - r.EndTime;
-                    var atomicUpdated = _store.UpdateRecordingFollowChainSeriesAtomic(
-                        r.Id,
-                        r.DataVersion,
-                        effectiveNewStart,
-                        ev.End,
-                        successorSeries,
-                        boundaryDelta);
-                    _log.Add("REC_FOLLOW_CHAIN_BOUNDARY", $"R{r.Id}",
-                        $"result={(atomicUpdated ? "UPDATED_SERIES_ATOMIC" : "REJECTED_SERIES_ATOMIC_CAS")} " +
-                        $"oldBoundary={r.EndTime:MM/dd HH:mm:ss} newBoundary={ev.End:MM/dd HH:mm:ss} deltaSec={boundaryDelta.TotalSeconds:F0} " +
-                        $"members=[{string.Join(',', successorSeries.Select(x => $"R{x.Id}"))}] memberCount={successorSeries.Count} " +
-                        $"source=active_recording_time_follow preserveDuration=True observedMemberFollowNext=True atomicBoundary=True " +
-                        $"rule=chain_follow_boundary_contract");
-                    if (!atomicUpdated)
-                        continue;
-
-                    // The committed series timing also supersedes the member-follow cache.
-                    // Otherwise the next member pass can undo this same transaction with old EPG timing.
-                    RememberCommittedChainFollowEvidence(successorSeries, boundaryDelta);
-                }
-                else
-                {
-                    var predecessorOnlyUpdated = _store.TryUpdateRecordingFollowTimeCas(
-                        r.Id, r.DataVersion, effectiveNewStart, ev.End);
-                    if (!predecessorOnlyUpdated)
-                    {
-                        _log.Add("REC_FOLLOW_CHAIN_BOUNDARY", $"R{r.Id}",
-                            $"result=REJECTED_PREDECESSOR_CAS reason=stale_recording_follow_snapshot followedBoundary={ev.End:MM/dd HH:mm:ss} " +
-                            $"action=abort_before_session_and_allocation_update rule=chain_follow_boundary_contract");
-                        continue;
-                    }
-                }
-            }
-
-            // RECORDING_FOLLOW_PROGRAM_GUIDE_TIME_PROMOTION_INVARIANT:
-            // 録画中FollowでReservation正本の時刻を更新した場合も、Plugin専用APIを追加せず、
-            // 既存のHost共通ProgramGuide正本とProgramGuideUpdated契約へ同じEventIdentityの時刻だけを昇格する。
-            // projectedEvent由来で既に同時刻ならUNCHANGED、録画worker live EITが先行した場合だけDB正本が更新される。
+            if ((startChanged || endChanged)
+                && !ApplyObservedTimesForSession(r, session, ev, effectiveNewStart))
+                continue;
             if (startChanged || endChanged)
             {
                 var promoted = _epgStore.PromoteObservedEventTiming(
@@ -8165,7 +8137,10 @@ private readonly ReservationStore _store;
                 }
             }
 
-            if (!TryApplyRecordingFollowTiming(session, r, followedEnd, $"RecordingFollow R{r.Id}"))
+            // Observed-time changes already publish and allocate in the command's
+            // canonical exit. Only execution-timing changes use this branch.
+            if (!startChanged && !endChanged
+                && !TryApplyRecordingFollowTiming(session, r, followedEnd, $"RecordingFollow R{r.Id}"))
                 continue;
             var effectiveCaptureEnd = session.PhysicalCaptureEndTime;
 
@@ -8174,7 +8149,7 @@ private readonly ReservationStore _store;
                 $"oldEnd={r.EndTime:MM/dd HH:mm:ss} newEnd={ev.End:MM/dd HH:mm:ss} logicalSegmentEnd={followedEnd:MM/dd HH:mm:ss} physicalCaptureEnd={effectiveCaptureEnd:MM/dd HH:mm:ss} " +
                 $"tuner={LogTextContract.TrimOrDash(session.Lease.Name)} pid={session.ProcessId} now={now:MM/dd HH:mm:ss} rule=recording_timing_ssot_contract");
 
-            try
+            if (!startChanged && !endChanged) try
             {
                 _allocationRoute.Run(new ReservationAllocationRouteRequest(
                     Source: "RecordingFollow",
@@ -8195,8 +8170,8 @@ private readonly ReservationStore _store;
                 _log.Add("REC_FOLLOW_UPDATE", $"R{r.Id}", $"alloc_route_error={LogTextContract.TruncateWithDots(ex.Message, 240)}");
             }
 
-            // 前番組と直接境界のCASを収束させた後、最新snapshotで未開始memberを追従する。
-            FollowScheduledChainMembersFromActiveSession(_store.GetById(r.Id) ?? r, session);
+            if (!startChanged && !endChanged)
+                FollowScheduledChainMembersFromActiveSession(_store.GetById(r.Id) ?? r, session);
 
             if (now >= followedEnd)
             {
@@ -8208,25 +8183,6 @@ private readonly ReservationStore _store;
         await Task.CompletedTask;
     }
 
-
-    private void RememberCommittedChainFollowEvidence(IReadOnlyList<Reservation> previousMembers, TimeSpan delta)
-    {
-        foreach (var member in previousMembers)
-        {
-            var projection = _programEvents.GetByEventKey(member.NetworkId, member.TransportStreamId, member.ServiceId, member.EventId);
-            var start = member.StartTime.Add(delta);
-            var end = member.EndTime.Add(delta);
-            // Remember the displaced projection, not a maximum end time: a negative delta must
-            // remain valid too. A later live p/f observation still has priority in the resolver.
-            var supersededKey = projection is not null && (delta >= TimeSpan.Zero
-                ? projection.Start < start || projection.End < end
-                : projection.Start > start || projection.End > end)
-                ? $"{projection.Start.Ticks}:{projection.End.Ticks}" : null;
-            _recordingTimeFollowEvidence[member.Id] = new RecordingTimeFollowEvidence(
-                member.NetworkId, member.TransportStreamId, member.ServiceId, member.EventId,
-                start, end, DateTime.Now, string.Empty, SupersededProjectionKey: supersededKey);
-        }
-    }
 
     private void RememberPreRecordTimeFollowEvidence(
         IReadOnlyList<Reservation> targets,
@@ -8435,13 +8391,8 @@ private readonly ReservationStore _store;
         return evidence.Hold;
     }
 
-    private RecordingProgressDecision EvaluateRecordingProgress(RecordingSession session, Reservation reservation, DateTime now)
+    private static (RecordingPfSection? Present, RecordingPfSection? Following) ReadRecordingPfSections(RecordingSession session)
     {
-        if(reservation.Source==ReservationSource.Program || reservation.ServiceId==0 || reservation.EventId==0)
-            return new RecordingProgressDecision(RecordingProgressStatus.Unknown,null,false,false,default,"clock_time_reservation");
-
-        lock (session.FollowTimingPublicationGate)
-        {
             RecordingPfSection? present = null, following = null;
             try
             {
@@ -8466,6 +8417,17 @@ private readonly ReservationStore _store;
             catch(IOException) { }
             catch(ArgumentException) { }
             catch(UnauthorizedAccessException) { }
+            return (present, following);
+    }
+
+    private RecordingProgressDecision EvaluateRecordingProgress(RecordingSession session, Reservation reservation, DateTime now)
+    {
+        if(reservation.Source==ReservationSource.Program || reservation.ServiceId==0 || reservation.EventId==0)
+            return new RecordingProgressDecision(RecordingProgressStatus.Unknown,null,false,false,default,"clock_time_reservation");
+
+        lock (session.FollowTimingPublicationGate)
+        {
+            var (present, following) = ReadRecordingPfSections(session);
             _recordingProgress.TryGetValue(reservation.Id,out var previous);
             if(previous is null && session.ChainControl is not null && session.ChainControl.TryGetSegment(reservation.Id,out var persisted))
                 previous=persisted.Progress;
@@ -8502,111 +8464,106 @@ private readonly ReservationStore _store;
     }
 
 
-    private IReadOnlyList<Reservation> GetScheduledLinearChainSuccessorSeries(Reservation activeReservation)
+    private IReadOnlyList<Reservation> ObservedTimeComponent(Reservation active)
     {
-        // The active predecessor can be the root reservation itself. Root reservations are not marked
-        // IsUserChain; only successors carry the explicit chain linkage. Resolve topology from the
-        // canonical predecessor links instead of treating IsUserChain on the active row as membership.
-        var operationalLinks = _store.GetOperationalChainPredecessors(
-            _ini.UserChainRecordingEnabled, GetActiveSharedCaptureChainRootIds());
-        var all = _store.GetAll();
-        var result = new List<Reservation>();
-        var currentId = activeReservation.Id;
-        var visited = new HashSet<int> { currentId };
-
-        while (true)
-        {
-            var children = all
-                .Where(x => operationalLinks.TryGetValue(x.Id, out var previousId)
-                    && previousId == currentId
-                    && x.Status == ReservationStatus.Scheduled
-                    && x.IsEnabled
-                    && IsSameServiceIdentity(activeReservation, x))
-                .OrderBy(x => x.StartTime)
-                .ThenBy(x => x.Id)
-                .ToList();
-
-            if (children.Count == 0)
-                break;
-            if (children.Count != 1)
-                return Array.Empty<Reservation>();
-
-            var child = children[0];
-            if (!visited.Add(child.Id))
-                return Array.Empty<Reservation>();
-
-            result.Add(child);
-            currentId = child.Id;
-        }
-
-        return result;
+        var root = active.UserChainRootId ?? active.Id;
+        return _store.GetAll().Where(r => r.Id == root || r.UserChainRootId == root)
+            .Select(r => r.SnapshotForChainRequest()).ToArray();
     }
 
-    private bool FollowScheduledChainMembersFromActiveSession(Reservation activeReservation, RecordingSession session)
+    private bool ApplyObservedTimesForSession(Reservation active, RecordingSession session,
+        EpgEvent activeEvent, DateTime activeStart)
     {
-        // The active reservation may be the chain root (IsUserChain=false). Successor/root identity is
-        // authoritative, so do not suppress member follow based on the root row's IsUserChain flag.
-        var rootId = activeReservation.UserChainRootId ?? activeReservation.Id;
-        if (!ChainReservationContract.IsOperationalRoot(_ini.UserChainRecordingEnabled,
-                rootId, GetActiveSharedCaptureChainRootIds())) return false;
-        var targets = _store.GetAll()
-            .Where(x => x.IsUserChain
-                && x.Id != activeReservation.Id
-                && x.UserChainRootId == rootId
-                && x.Status == ReservationStatus.Scheduled
-                && x.IsEnabled
-                && IsSameServiceIdentity(activeReservation, x))
-            .OrderBy(x => x.StartTime)
-            .ThenBy(x => x.Id)
-            .ToList();
-        if (targets.Count == 0)
-            return false;
-
-        // ACTIVE_CHAIN_SESSION_TIME_FOLLOW_INVARIANT:
-        // 未開始memberもPreRecで実観測した時刻証拠より古いProgramGuide投影へ巻き戻さない。
-        // 後ろへの延長は受け入れるが、追加worker、再選局、追加Tuner leaseは禁止する。
-        var resolvedEvents = new List<EpgEvent>(targets.Count);
-        foreach (var target in targets)
+        if (session.FollowTimingPublicationPending)
         {
-            var projected = _programEvents.GetByEventKey(target.NetworkId, target.TransportStreamId, target.ServiceId, target.EventId)?.ToEpgEvent();
-            var resolved = ResolveRecordingFollowEvent(target, projected, session);
-            if (resolved is not null)
-                resolvedEvents.Add(resolved);
-        }
-
-        var results = _store.ApplyTimeFollowingDetailedFromObservedEvents(
-            targets,
-            resolvedEvents,
-            allowUserChainSeriesFollow: true);
-        var updated = results.Where(x => x.Updated).ToList();
-
-        _log.Add("REC_CHAIN_MEMBER_FOLLOW", $"R{activeReservation.Id}",
-            $"result={(updated.Count > 0 ? "UPDATED" : "NO_CHANGE")} root=R{rootId} source=active_recording_session_no_extra_tuner tuner={LogTextContract.TrimOrDash(session.Lease.Name)} pid={session.ProcessId} checked={results.Count} updated={updated.Count} targets=[{string.Join(',', targets.Select(x => $"R{x.Id}"))}] updatedIds=[{string.Join(',', updated.Select(x => $"R{x.ReservationId}"))}] childWorkers=0 extraTunerLease=0 rule=chain_time_follow_single_session_contract");
-
-        if (updated.Count == 0)
+            PublishObservedChainTimes(active.Id);
             return false;
-
-        if (session.IsSharedChainCapture)
-        {
-            TryApplyRecordingFollowTiming(session, activeReservation, session.LogicalSegmentEndTime,
-                $"ChainMemberFollow R{activeReservation.Id}");
         }
-
-        _allocationRoute.Run(new ReservationAllocationRouteRequest(
-            Source: "RecordingFollow",
-            Action: $"Reevaluate:ChainMembers:R{activeReservation.Id}",
-            RunKeywordMatcher: false,
-            SyncProgramRuleReservations: false,
-            ReevaluateAllocations: true,
-            RefreshPreRecordEpgEntries: false,
-            RefreshWakeTask: false,
-            BypassStopPhaseGate: false,
-            EmitConflictLogs: true,
-            ConflictLogCategory: "REC_CHAIN_FOLLOW_ALLOC",
-            ConflictLogTitle: $"R{activeReservation.Id}"));
-        return session.IsSharedChainCapture;
+        var expected = ObservedTimeComponent(active);
+        if (!expected.Any(r => r.Id == active.Id && r.DataVersion == active.DataVersion && r.Status == active.Status)) return false;
+        var observations = new List<EpgEvent>();
+        foreach (var row in expected)
+        {
+            if (row.Id == active.Id)
+            {
+                var value = CloneEpgEventWithEnd(activeEvent, activeEvent.End);
+                value.Start = activeStart;
+                observations.Add(value);
+            }
+            else if (row.IsEnabled && row.Status is ReservationStatus.Scheduled or ReservationStatus.Starting)
+            {
+                var projected = _programEvents.GetByEventKey(row.NetworkId,row.TransportStreamId,row.ServiceId,row.EventId)?.ToEpgEvent();
+                var value = projected;
+                if (_recordingTimeFollowEvidence.TryGetValue(row.Id, out var evidence)
+                    && (value is null || value.UpdatedAt < evidence.ObservedAt))
+                    value = new EpgEvent { NetworkId=row.NetworkId, TransportStreamId=row.TransportStreamId,
+                        ServiceId=row.ServiceId, EventId=row.EventId, Start=evidence.Start, End=evidence.End,
+                        Title=row.Title, ServiceName=row.ServiceName, UpdatedAt=evidence.ObservedAt };
+                if (value is not null) observations.Add(value);
+            }
+        }
+        var byId = expected.ToDictionary(r=>r.Id);
+        var timesChanged = observations.Any(ev=>expected.Any(r=>r.NetworkId==ev.NetworkId
+            && r.TransportStreamId==ev.TransportStreamId && r.ServiceId==ev.ServiceId && r.EventId==ev.EventId
+            && (r.StartTime!=ev.Start || r.EndTime!=ev.End || !string.IsNullOrWhiteSpace(ev.Title)&&r.Title!=ev.Title)));
+        var disconnected = _ini.AutomaticChainRecordingEnabled && expected.Any(r=>r.UserChainPreviousId is int previous
+            && (!byId.TryGetValue(previous,out var parent) || parent.EndTime!=r.StartTime
+                || !IsSameServiceIdentity(parent,r)));
+        if (!timesChanged && !disconnected) return true;
+        var command = new ObservedChainTimeCommand(expected, observations, active.Id);
+        _allocationRoute.Run(new ReservationAllocationRouteRequest("RecordingFollow", "ObservedProgrammeTimes",
+            SyncProgramRuleReservations:false, ReevaluateAllocations:false, RefreshWakeTask:false,
+            WakeRefreshMode:ReservationAllocationWakeRefreshMode.BoundedCoalesce, TopologyCommands:new[]{command}));
+        return command.Applied == true && command.Published;
     }
 
+    private bool FollowScheduledChainMembersFromActiveSession(Reservation active, RecordingSession session)
+    {
+        if (ObservedTimeComponent(active).Count <= 1) return false;
+        var projected = _programEvents.GetByEventKey(active.NetworkId,active.TransportStreamId,active.ServiceId,active.EventId)?.ToEpgEvent();
+        var observed = ResolveRecordingFollowEvent(active, projected, session);
+        return observed is not null && ApplyObservedTimesForSession(active, session, observed, active.StartTime);
+    }
+
+    internal void ExecuteObservedChainTimeCore(ReservationStore store, IReadOnlyList<Reservation> expected,
+        IReadOnlyList<EpgEvent> observed, int owner, Action<bool,bool> receipt)
+    {
+        if (!ReferenceEquals(store,_store)) throw new InvalidOperationException("Observed-time store differs.");
+        if (!_chainEditAdmission.TryEnterEdit(out var exclusion)) return;
+        using var admission = exclusion!;
+        RecordingSession? session;
+        lock (_sessionGate) _activeSessions.TryGetValue(owner,out session);
+        if (session is null || session.ReservationId != owner) { receipt(false,false); return; }
+        var prepared = new HashSet<int>();
+        var byId = expected.ToDictionary(r=>r.Id);
+        var now = DateTime.Now;
+        if (session.ChainControl is not null)
+            foreach (var segment in session.ChainControl.ReadSnapshot().Segments.Where(x=>x.Enabled))
+                if (byId.TryGetValue(segment.ReservationId,out var child)
+                    && child.Id != owner && child.UserChainPreviousId is int previous
+                    && byId.TryGetValue(previous,out var parent)
+                    && parent.Status is not (ReservationStatus.Completed or ReservationStatus.Failed or ReservationStatus.Cancelled)
+                    && (child.Status is ReservationStatus.Starting or ReservationStatus.Recording || segment.OpenAt <= now))
+                    prepared.Add(child.Id);
+        var applied = store.ApplyObservedChainTimesAtomic(expected,observed,_ini.AutomaticChainRecordingEnabled,prepared,
+            changed=>
+            {
+                receipt(true,changed);admission.Dispose();
+                _log.Add("REC_FOLLOW_CHAIN_BOUNDARY",$"R{owner}",
+                    $"result=OBSERVED_COMPONENT_COMMITTED changed={changed} automatic={_ini.AutomaticChainRecordingEnabled} preparedBoundaries={prepared.Count} members={expected.Count} source=each_programme_event rule=chain_follow_boundary_contract");
+            });
+        if (!applied) receipt(false,false);
+    }
+
+    internal bool PublishObservedChainTimes(int owner)
+    {
+        RecordingSession? session;
+        lock (_sessionGate) _activeSessions.TryGetValue(owner,out session);
+        if (session is null) return true; // The physical owner has already completed its normal stop.
+        var row = _store.GetById(owner);
+        return row is not null && TryApplyRecordingFollowTiming(session,row,
+            ResolveRecordingExecutionEnd(session,row,row.EndTime.AddSeconds(session.PostEndMarginSeconds)),"ObservedProgrammeTimes");
+    }
     private IReadOnlyList<Reservation> GetScheduledDirectChainSuccessors(Reservation predecessor)
     {
         var operationalLinks = _store.GetOperationalChainPredecessors(
@@ -8638,15 +8595,15 @@ private readonly ReservationStore _store;
             // for the generic stop path until the physical capture itself reaches its end.
             toEnd = _activeSessions.Values
                 .Where(s => s.IsRecordingCommitted
-                    && now >= s.LogicalSegmentEndTime
-                    && (!s.IsSharedChainCapture || now >= s.PhysicalCaptureEndTime))
+                    && (s.PendingStopRequest is not null || (now >= s.LogicalSegmentEndTime
+                    && (!s.IsSharedChainCapture || now >= s.PhysicalCaptureEndTime))))
                 .ToList();
         }
 
         foreach (var session in toEnd)
         {
             var reservation = _store.GetById(session.ReservationId);
-            if (reservation is not null
+            if (session.PendingStopRequest is null && reservation is not null
                 && IsLivePresentStopHoldActive(session, reservation, now, out var liveEvidence))
             {
                 _log.Add("REC_STOP_LIVE_PRESENT_HOLD", $"R{session.ReservationId}",
@@ -8667,11 +8624,17 @@ private readonly ReservationStore _store;
         bool suppressPostStopMaintenance = false,
         bool preserveRecordingLifecycleForRecovery = false)
     {
+        if (session.PendingStopRequest is { } pendingStop)
+        {
+            finalStatus = pendingStop.FinalStatus;
+            suppressPostStopMaintenance = pendingStop.SuppressPostStopMaintenance;
+            preserveRecordingLifecycleForRecovery = pendingStop.PreserveRecordingLifecycleForRecovery;
+        }
         // Generic logical completion must never tear down a physical capture that is still
         // owned by a continuous chain. This guard is deliberately inside StopSessionAsync as
         // well as the periodic end selector so every caller shares the same tuner-lifetime SSOT.
         // Explicit failure/recovery paths are not suppressed.
-        if (finalStatus == ReservationStatus.Completed
+        if (session.PendingStopRequest is null && finalStatus == ReservationStatus.Completed
             && session.IsSharedChainCapture
             && DateTime.Now < session.PhysicalCaptureEndTime)
         {
@@ -8712,6 +8675,7 @@ private readonly ReservationStore _store;
         try
         {
             var finalizationCompleted = false;
+            var physicalReleasePending = false;
             Exception? stopFailure = null;
             long? stoppingDataVersion = null;
             var lifecycleClaimed = false;
@@ -8834,15 +8798,26 @@ private readonly ReservationStore _store;
                 _log.Add("REC_STOP_COMMON_ENTER", $"R{rid}",
                     $"mode={stopMode} group={LogTextContract.TrimOrDash(stopGroup)} pid={pid} route={("TvAIrEpgRecOnly")} recorderStopTarget={recorderStopTarget} rule=release_contract");
                 _log.Add("REC_STOP_MODE", $"R{rid}",
-                    $"mode={stopMode} reason=release_contract group={LogTextContract.TrimOrDash(stopGroup)} pid={pid} stopTarget={recorderStopTarget} pt3LockDuringStopWait=False timeoutMs={TvAIrEpgRecStopTimeoutMs}");
+                    $"mode={stopMode} reason=release_contract group={LogTextContract.TrimOrDash(stopGroup)} pid={pid} stopTarget={recorderStopTarget} pt3LockDuringStopWait=False acknowledgementTimeoutMs={RecordingWorkerShutdown.AcknowledgementTimeoutMs} cleanupTimeoutMs={RecordingWorkerShutdown.CleanupTimeoutMs}");
 
                 // TvAIrEpgRecへstop signalを送り、既にworker消失を確認した経路では停止要求とKillを重ねない。
                 bool manualStop;
                 lock (_sessionGate) manualStop = _manualStopRequests.Contains(rid);
                 if (manualStop) _recordingResults.Files.MarkManualStop(session.JobPath,session.PlannedRecordingFilePath);
                 physicalStopStarted = true;
-                var recorderStopSucceeded = processAlreadyGone
-                    || await TryStopTvAIrEpgRecProcessAsync(session, rid, TvAIrEpgRecStopTimeoutMs).ConfigureAwait(false);
+                var stopOutcome = processAlreadyGone ? RecordingWorkerStopOutcome.Exited
+                    : await TryStopTvAIrEpgRecProcessAsync(session, rid, yieldPending: true).ConfigureAwait(false);
+                if (stopOutcome == RecordingWorkerStopOutcome.Pending)
+                {
+                    if (session.PendingStopRequest is null)
+                        _log.Add("REC_STOP_DECISION", $"R{rid}",
+                            $"result=WAITING_FOR_RELEASE acknowledged=True pid={pid} cleanupTimeoutMs={RecordingWorkerShutdown.CleanupTimeoutMs} leaseRetained=True sessionRetained=True action=retry_existing_end_check rule=recording_physical_release_contract");
+                    session.RetainPendingStopRequest(new(finalStatus, suppressPostStopMaintenance, preserveRecordingLifecycleForRecovery));
+                    physicalReleasePending = true;
+                    commitEvents();
+                    return;
+                }
+                var recorderStopSucceeded = stopOutcome == RecordingWorkerStopOutcome.Exited;
                 var processExitedWithoutKill = recorderStopSucceeded;
                 terminationEvidence.StopRequestResult = processAlreadyGone
                     ? "process_already_gone"
@@ -8882,30 +8857,16 @@ private readonly ReservationStore _store;
                         $"stage=skipped pid={pid} route={("TvAIrEpgRecOnly")} recorderStopSucceeded=True gracefulExitSucceeded=True reason={(processAlreadyGone ? "process_already_gone" : "no_kill_after_recordstop_ok")}");
                 }
 
-                // RECORDING_PHYSICAL_RELEASE_INVARIANT:
-                // worker終了でBonDriverプロセス所有権が消滅した後、lease解放とgeneration更新へ直結する。
-                // 物理解放証拠の後へ不要な固定settleを追加してTuner再利用を遅らせてはならない。
-                _log.Add("REC_STOP_DEVICE_RELEASE_EVIDENCE", $"R{rid}",
-                    $"result=READY fixedWaitMs=0 processExited={processExitedWithoutKill || processAlreadyGone} tuner={LogTextContract.TrimOrDash(session.Lease.Name)} rule=recording_physical_release_contract");
-
-                try
+                if (!TryReleaseStoppedRecordingOwner(session, processExitedWithoutKill || processAlreadyGone, terminationEvidence))
                 {
-                    session.Lease.Dispose();
-                    terminationEvidence.LeaseReleaseResult = "released";
+                    session.RetainPendingStopRequest(new(finalStatus, suppressPostStopMaintenance, preserveRecordingLifecycleForRecovery));
+                    physicalReleasePending = true;
+                    _log.Add("REC_STOP_DECISION", $"R{rid}",
+                        $"result=RETRY_PENDING reason=physical_owner_not_released finalStatus={finalStatus} pid={pid} leaseRetained=True sessionRetained=True action=retry_existing_end_check rule=recording_physical_release_contract");
+                    commitEvents();
+                    return;
                 }
-                catch (Exception ex)
-                {
-                    terminationEvidence.LeaseReleaseResult = $"failed:{LogTextContract.TrimOrDash(ex.GetType().Name)}";
-                    _log.Add("REC_RELEASE_EVIDENCE", $"R{rid}",
-                        $"result=FAILED target=tuner_lease pid={pid} reason={LogTextContract.TrimOrDash(ex.Message)} rule=recording_termination_evidence");
-                }
-                terminationEvidence.TunerStateAfterRelease = _tunerPool.GetStatusSummary();
-                lock (_sessionGate)
-                {
-                    _activeSessions.Remove(rid);
-                    _recordingTerminalFailureReasons.Remove(rid);
-                }
-                _recordingStartupZeroByteReloadAttempts.TryRemove(rid, out _);
+                session.ClearPendingStopRequest();
 
                 var verifyReservation = _store.GetById(rid);
                 RecordingTsVerifier.VerificationResult? tsVerification = null;
@@ -8935,14 +8896,13 @@ private readonly ReservationStore _store;
                 var qualityContext = BuildActiveRecordingGroupContext(qualityGroup ?? "-");
                 _log.Add("REC_QUALITY_RESULT", $"R{rid}",
                     $"service={LogTextContract.TrimOrDash(qualityService)} title={ReservationTitleDisplayContract.ForLog(qualityTitle, 80)} " +
-                    $"qualityClass={qualityClassification.ClassName} severity={qualityClassification.Severity} userMeaning={qualityClassification.UserMeaning} action={qualityClassification.Action} " +
+                    $"qualityClass={qualityClassification.ClassName} severity={qualityClassification.Severity} userMeaning={qualityClassification.UserMeaning} " +
                     $"verdict={LogTextContract.TrimOrDash(recorderOutcome.QualityVerdict)} responseExists={recorderOutcome.ResponseExists} responseSuccess={recorderOutcome.Success} " +
                     $"qualityGroup={LogTextContract.TrimOrDash(qualityContext.Group)} qualityTuner={LogTextContract.TrimOrDash(session.Lease.Name)} qualityDid={LogTextContract.TrimOrDash(session.Lease.Did)} concurrentSameGroupRecordings={qualityContext.Count} concurrentSameGroupTuners={LogTextContract.TrimOrDash(qualityContext.Names)} concurrentSameGroupDids={LogTextContract.TrimOrDash(qualityContext.Dids)} " +
                     $"inputRawDrops={LogTextContract.TrimOrDash(recorderOutcome.RawContinuityDrops)} inputRawCcErrors={LogTextContract.TrimOrDash(recorderOutcome.RawContinuityErrors)} inputRawSyncErrors={LogTextContract.TrimOrDash(recorderOutcome.RawSyncErrors)} inputRawScrambled={LogTextContract.TrimOrDash(recorderOutcome.RawScrambledPackets)} " +
                     $"outputDrops={LogTextContract.TrimOrDash(recorderOutcome.OutputContinuityDrops)} outputCcErrors={LogTextContract.TrimOrDash(recorderOutcome.OutputContinuityErrors)} outputSyncErrors={LogTextContract.TrimOrDash(recorderOutcome.OutputSyncErrors)} outputScrambled={LogTextContract.TrimOrDash(recorderOutcome.OutputScrambledPackets)} outputTargetMediaScrambled={LogTextContract.TrimOrDash(recorderOutcome.OutputTargetMediaScrambledPackets)} " +
                     $"rawLayerMeaning=pre_write_input_observation outputLayerMeaning=recorded_file_integrity runtimeStatsEmitted={LogTextContract.TrimOrDash(recorderOutcome.RuntimeStatsEmitted)} runtimeStatsPath={LogTextContract.TrimOrDash(recorderOutcome.RuntimeStatsPath)} " +
                     $"rule=release_contract");
-                LogRecordingWorkerQualityCorrelation(rid, qualityService, qualityTitle, qualityClassification, recorderOutcome, qualityContext, session.Lease.Name, session.Lease.Did);
                 LogRecordingWorkerRuntimeTimeline(rid, qualityService, qualityTitle, qualityGroup ?? "-", recorderOutcome);
                 if (finalStatus == ReservationStatus.Completed && (!recorderOutcome.ResponseExists || !recorderOutcome.Success))
                 {
@@ -9212,7 +9172,7 @@ private readonly ReservationStore _store;
             {
                 try
                 {
-                    if (!finalizationCompleted)
+                    if (!finalizationCompleted && !physicalReleasePending)
                     {
                         var exceptionSettleApplied = false;
                         string? committedStopFailureReason = null;
@@ -9287,6 +9247,35 @@ private readonly ReservationStore _store;
 
 
     // RECORDING_RESULT_FINALIZED_FILE_RELEASE_INVARIANT:
+    private bool TryReleaseStoppedRecordingOwner(RecordingSession session, bool gracefulExit, RecordingTerminationEvidence evidence)
+    {
+        var exited = !IsOwnedRecordingWorkerAlive(session);
+        _log.Add("REC_STOP_DEVICE_RELEASE_EVIDENCE", $"R{session.ReservationId}",
+            $"result={(exited ? "READY" : "NOT_READY")} fixedWaitMs=0 processExited={exited} gracefulExit={gracefulExit} tuner={LogTextContract.TrimOrDash(session.Lease.Name)} rule=recording_physical_release_contract");
+        if (!exited)
+        {
+            evidence.LeaseReleaseResult = "retained_worker_alive";
+            return false;
+        }
+        try { session.Lease.Dispose(); }
+        catch (Exception ex)
+        {
+            evidence.LeaseReleaseResult = $"failed:{LogTextContract.TrimOrDash(ex.GetType().Name)}";
+            _log.Add("REC_RELEASE_EVIDENCE", $"R{session.ReservationId}",
+                $"result=FAILED target=tuner_lease pid={session.ProcessId} reason={LogTextContract.TrimOrDash(ex.Message)} rule=recording_termination_evidence");
+        }
+        if (session.Lease.IsIdentityCurrent) return false;
+        evidence.LeaseReleaseResult = "released";
+        evidence.TunerStateAfterRelease = _tunerPool.GetStatusSummary();
+        lock (_sessionGate)
+        {
+            _activeSessions.Remove(session.ReservationId);
+            _recordingTerminalFailureReasons.Remove(session.ReservationId);
+        }
+        _recordingStartupZeroByteReloadAttempts.TryRemove(session.ReservationId, out _);
+        return true;
+    }
+
     private RecordingResultUpsertOutcome StageAndStoreRecordingResult(Reservation reservation,
         TvAirRecordingResultDto result,RecordingTerminationEvidence evidence)
     {
@@ -9884,6 +9873,7 @@ private readonly ReservationStore _store;
                 session.ProgressPath,
                 session.StopSignalPath,
                 session.RuntimeStatsPath,
+                session.WorkerRuntimeStatsPath,
                 outcome.RuntimeStatsPath
             }
             .Where(p => !string.IsNullOrWhiteSpace(p))
@@ -9898,34 +9888,11 @@ private readonly ReservationStore _store;
             return;
         }
 
-        var deleted = 0;
-        var failed = 0;
-        foreach (var path in targets)
-        {
-            if (_recordingResults?.Files.IsPendingArtifact(path) == true) continue;
-            try
-            {
-                if (File.Exists(path))
-                {
-                    File.Delete(path);
-                    deleted++;
-                }
-                else if (Directory.Exists(path))
-                {
-                    Directory.Delete(path, recursive: true);
-                    deleted++;
-                }
-            }
-            catch
-            {
-                failed++;
-            }
-        }
-
+        var cleanup = RuntimeArtifactCleanup.DeleteReleasedFiles(targets, Path.GetDirectoryName(session.JobPath)!,
+            path => _recordingResults?.Files.IsPendingArtifact(path) == true);
         _log.Add("TVAIREPGREC_RECORD_RUNTIME_CLEANUP", $"R{reservationId}",
-            $"result=OK status={finalStatus} deleted={deleted} failed={failed} targetFiles={targets.Count} reason=completed_recording_runtime_files_are_internal_artifacts rule=release_contract");
+            $"result={cleanup.Status} status={finalStatus} deleted={cleanup.Deleted} failed={cleanup.Failures.Count} failedFiles=[{string.Join(";", cleanup.Failures)}] targetFiles={targets.Count} reason=completed_recording_runtime_files_are_internal_artifacts rule=release_contract");
     }
-
     private static async Task<bool> WaitForProcessExitSignalAsync(
         System.Diagnostics.Process process,
         int timeoutMs,
@@ -9953,29 +9920,40 @@ private readonly ReservationStore _store;
         if (string.IsNullOrWhiteSpace(progressPath) || !File.Exists(progressPath)) return "progress=missing";
         try
         {
-            var lines = File.ReadLines(progressPath).Where(x => !string.IsNullOrWhiteSpace(x)).TakeLast(80).ToList();
+            var lines = JsonlTailReader.Read(progressPath, 80);
             var stages = new List<string>();
+            var lastStage = string.Empty;
+            var lastAt = string.Empty;
             foreach (var line in lines)
             {
                 try
                 {
                     using var doc = JsonDocument.Parse(line);
                     var root = doc.RootElement;
-                    var stage = GetJsonString(root, "stage");
-                    var message = LogTextContract.TruncateWithDots(GetJsonString(root, "message"), 120);
+                    var stage = GetJsonString(root, "Stage");
+                    var message = LogTextContract.TruncateWithDots(GetJsonString(root, "Message"), 120);
                     if (stage.Contains("stop", StringComparison.OrdinalIgnoreCase)
                         || stage.Contains("shutdown", StringComparison.OrdinalIgnoreCase)
                         || stage.Contains("flush", StringComparison.OrdinalIgnoreCase)
                         || stage.Contains("close", StringComparison.OrdinalIgnoreCase)
                         || stage.Contains("release", StringComparison.OrdinalIgnoreCase))
                     {
-                        stages.Add($"{stage}:{message}");
+                        lastStage = stage;
+                        if (stage.EndsWith("record_shutdown_stage", StringComparison.Ordinal))
+                        {
+                            var detailStage = GetJsonString(root, "Message").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+                                .FirstOrDefault(part => part.StartsWith("stage=", StringComparison.Ordinal));
+                            if (detailStage is not null) lastStage = detailStage[6..];
+                        }
+                        lastAt = GetJsonString(root, "Timestamp");
+                        stages.Add($"{lastStage}:{message}");
                     }
                 }
                 catch { }
             }
             if (stages.Count == 0) return $"progress=found stopStages=0 tailLines={lines.Count}";
-            return $"progress=found stopStages={stages.Count} tail={LogTextContract.TruncateWithDots(string.Join(" | ", stages.TakeLast(8)), 700)}";
+            // Preserve the last reached boundary before bounding older context.
+            return $"progress=found stopStages={stages.Count} lastStage={lastStage} lastAt={lastAt} newestFirst={LogTextContract.TruncateWithDots(string.Join(" | ", stages.TakeLast(8).Reverse()), 700)}";
         }
         catch (Exception ex)
         {
@@ -9983,67 +9961,62 @@ private readonly ReservationStore _store;
         }
     }
 
-    private async Task<bool> TryStopTvAIrEpgRecProcessAsync(RecordingSession session, int reservationId, int timeoutMs)
+    private async Task<RecordingWorkerStopOutcome> TryStopTvAIrEpgRecProcessAsync(
+        RecordingSession session, int reservationId, bool yieldPending = false)
     {
         var pid = session.ProcessId;
         try
         {
             if (string.IsNullOrWhiteSpace(session.StopSignalPath))
+                throw new InvalidOperationException("Recording stop signal path is empty.");
+            await session.Shutdown.RequestAsync(async () =>
             {
+                Directory.CreateDirectory(Path.GetDirectoryName(session.StopSignalPath) ?? AppContext.BaseDirectory);
+                await File.WriteAllTextAsync(session.StopSignalPath, DateTime.Now.ToString("O")).ConfigureAwait(false);
                 _log.Add("TVAIREPGREC_STOP_SIGNAL", $"R{reservationId}",
-                    $"result=NG reason=stop_signal_path_empty pid={pid} rule=release_contract");
-                return false;
-            }
-
-            Directory.CreateDirectory(Path.GetDirectoryName(session.StopSignalPath) ?? AppContext.BaseDirectory);
-            await File.WriteAllTextAsync(session.StopSignalPath, DateTime.Now.ToString("O")).ConfigureAwait(false);
-            _log.Add("TVAIREPGREC_STOP_SIGNAL", $"R{reservationId}",
-                $"result=SENT pid={pid} stopSignal={LogTextContract.TrimOrDash(session.StopSignalPath)} response={LogTextContract.TrimOrDash(session.ResponsePath)} timeoutMs={timeoutMs} rule=release_contract");
-
-            var started = DateTime.UtcNow;
-            bool exited;
+                    $"result=SENT pid={pid} stopSignal={LogTextContract.TrimOrDash(session.StopSignalPath)} response={LogTextContract.TrimOrDash(session.ResponsePath)} acknowledgementTimeoutMs={RecordingWorkerShutdown.AcknowledgementTimeoutMs} cleanupTimeoutMs={RecordingWorkerShutdown.CleanupTimeoutMs} rule=release_contract");
+            }).ConfigureAwait(false);
+            RecordingWorkerStopOutcome outcome;
             try
             {
-                using var p = System.Diagnostics.Process.GetProcessById(pid);
-                exited = await WaitForProcessExitSignalAsync(p, timeoutMs).ConfigureAwait(false);
+                using var process = System.Diagnostics.Process.GetProcessById(pid);
+                // Never adopt a reused PID into this session's stop wait.
+                if (session.WorkerIdentity.ProcessStartTimeUtc is DateTime expectedStart
+                    && process.StartTime.ToUniversalTime() != expectedStart)
+                    return RecordingWorkerStopOutcome.Exited;
+                outcome = await session.Shutdown.WaitAsync(() => process.HasExited,
+                    milliseconds => WaitForProcessExitSignalAsync(process, milliseconds),
+                    () => RecordingWorkerShutdown.ReadAcknowledgement(session.ProgressPath, pid, session.WorkerIdentity.ProcessStartTimeUtc),
+                    yieldPending).ConfigureAwait(false);
 #if TVAIR_DEVELOPER_DIAGNOSTICS
-                _log.Add("WORKER_FOCUS_BOUNDARY", $"R{reservationId}",
-                    $"phase=record_stop_wait workerPid={pid} exited={exited} {TvAIr.Workers.WorkerFocusSnapshot.Capture()}");
+                if (outcome != RecordingWorkerStopOutcome.Pending)
+                    _log.Add("WORKER_FOCUS_BOUNDARY", $"R{reservationId}",
+                        $"phase=record_stop_wait workerPid={pid} exited={outcome == RecordingWorkerStopOutcome.Exited} {TvAIr.Workers.WorkerFocusSnapshot.Capture()}");
 #endif
             }
-            catch (ArgumentException)
+            catch (ArgumentException) { outcome = RecordingWorkerStopOutcome.Exited; }
+            if (outcome == RecordingWorkerStopOutcome.Pending) return outcome;
+            if (outcome == RecordingWorkerStopOutcome.Exited)
             {
-                exited = true;
-            }
-
-            if (exited)
-            {
-                var elapsed = (int)(DateTime.UtcNow - started).TotalMilliseconds;
-                // ResultPath is published before TvAIrEpgRec exits; process-exit evidence is the synchronization point.
-                // Do not reintroduce result-file polling after this point.
+                var elapsed = session.Shutdown.ElapsedMilliseconds;
                 var responseExists = !string.IsNullOrWhiteSpace(session.ResponsePath) && File.Exists(session.ResponsePath);
                 var fileSize = File.Exists(session.RecordingFilePath) ? new FileInfo(session.RecordingFilePath).Length : -1;
-                var bridgeResponse = ReadRecordingWorkerResponseSummary(session.ResponsePath);
+                var response = ReadRecordingWorkerResponseSummary(session.ResponsePath);
                 _log.Add("TVAIREPGREC_STOP_RESULT", $"R{reservationId}",
-                    $"result=OK pid={pid} elapsedMs={elapsed} responseExists={responseExists} resultPublication=before_process_exit fileSize={fileSize} path={LogTextContract.TrimOrDash(session.RecordingFilePath)} response={bridgeResponse} rule=release_contract");
-                return true;
+                    $"result=OK pid={pid} elapsedMs={elapsed} responseExists={responseExists} resultPublication=before_process_exit fileSize={fileSize} path={LogTextContract.TrimOrDash(session.RecordingFilePath)} response={response} rule=release_contract");
             }
-
-            var timeoutResponse = ReadRecordingWorkerResponseSummary(session.ResponsePath);
-            var stopProgress = ReadTvAIrEpgRecStopProgressSummary(session.ProgressPath);
-            _log.Add("TVAIREPGREC_STOP_RESULT", $"R{reservationId}",
-                $"result=TIMEOUT pid={pid} timeoutMs={timeoutMs} response={timeoutResponse} progress={stopProgress} fallback=single_pid_exit rule=release_contract");
-            return false;
+            else
+                _log.Add("TVAIREPGREC_STOP_RESULT", $"R{reservationId}",
+                    $"result=TIMEOUT reason={(session.Shutdown.IsAcknowledged ? "cleanup_deadline" : "stop_ack_missing")} pid={pid} acknowledgementTimeoutMs={RecordingWorkerShutdown.AcknowledgementTimeoutMs} cleanupTimeoutMs={RecordingWorkerShutdown.CleanupTimeoutMs} response={ReadRecordingWorkerResponseSummary(session.ResponsePath)} progress={ReadTvAIrEpgRecStopProgressSummary(session.ProgressPath)} fallback=single_pid_exit rule=release_contract");
+            return outcome;
         }
         catch (Exception ex)
         {
-            var exceptionResponse = ReadRecordingWorkerResponseSummary(session.ResponsePath);
             _log.Add("TVAIREPGREC_STOP_RESULT", $"R{reservationId}",
-                $"result=NG pid={pid} error={LogTextContract.TruncateWithDots(ex.Message, 240)} response={exceptionResponse} fallback=single_pid_exit rule=release_contract");
-            return false;
+                $"result=NG pid={pid} error={LogTextContract.TruncateWithDots(ex.Message, 240)} response={ReadRecordingWorkerResponseSummary(session.ResponsePath)} fallback=single_pid_exit rule=release_contract");
+            return RecordingWorkerStopOutcome.TimedOut;
         }
     }
-
     /// <summary>
     /// Bridge RecordStop が成功した録画用 TVTest を、Killではなく通常終了へ寄せる。
     /// CloseMainWindow が使えない/待っても残る場合のみ呼び出し側で単体PID終了へフォールバックする。
@@ -10090,7 +10063,7 @@ private readonly ReservationStore _store;
             var killWaitStarted = DateTime.UtcNow;
             try
             {
-                if (await WaitForProcessExitSignalAsync(target, 5000).ConfigureAwait(false))
+                if (await WaitForProcessExitSignalAsync(target, RecordingWorkerShutdown.KillWaitTimeoutMs).ConfigureAwait(false))
                 {
                     var elapsedMs = (int)(DateTime.UtcNow - killWaitStarted).TotalMilliseconds;
                     _log.Add("PROC_TRACE", $"R{reservationId}",
@@ -10130,7 +10103,7 @@ private readonly ReservationStore _store;
         List<RecordingSession> all;
         lock (_sessionGate) all = _activeSessions.Values.ToList();
 
-        foreach (var s in all)
+        await Task.WhenAll(all.Select(async s =>
         {
             var now = DateTime.Now;
             var preserveForRecovery = now < s.PlannedEndTime;
@@ -10141,12 +10114,16 @@ private readonly ReservationStore _store;
                     "action=stop_physical_worker_release_lease_keep_recording_lifecycle rule=interrupted_recording_recovery_contract");
             }
 
-            await StopSessionAsync(
-                s,
-                ReservationStatus.Completed,
-                suppressPostStopMaintenance: preserveForRecovery,
-                preserveRecordingLifecycleForRecovery: preserveForRecovery).ConfigureAwait(false);
-        }
+            do
+            {
+                await StopSessionAsync(s, ReservationStatus.Completed,
+                    suppressPostStopMaintenance: preserveForRecovery,
+                    preserveRecordingLifecycleForRecovery: preserveForRecovery).ConfigureAwait(false);
+                await s.WaitForFinalizationAttemptAsync().ConfigureAwait(false);
+                if (s.PendingStopRequest is null) break;
+                await Task.Delay(100).ConfigureAwait(false);
+            } while (true);
+        })).ConfigureAwait(false);
     }
 
 
@@ -10330,12 +10307,7 @@ private readonly ReservationStore _store;
         return result;
     }
 
-    private bool IsOperationalChainSeriesOwner(Reservation r)
-        => _store.GetOperationalChainPredecessors(
-            _ini.UserChainRecordingEnabled, GetActiveSharedCaptureChainRootIds())
-            .Values.Contains(r.Id);
-
-    private bool IsChainContinuation(Reservation r)
+private bool IsChainContinuation(Reservation r)
         => _store.GetOperationalChainPredecessors(
             _ini.UserChainRecordingEnabled, GetActiveSharedCaptureChainRootIds())
             .TryGetValue(r.Id, out var predecessorId)
@@ -10482,9 +10454,9 @@ private readonly ReservationStore _store;
         var result = new RecordingAbortCleanupResult(false, false);
         try
         {
-            var stopped = false;
-            try { stopped = await TryStopTvAIrEpgRecProcessAsync(session, session.ReservationId, TvAIrEpgRecStopTimeoutMs).ConfigureAwait(false); } catch { }
-            if (!stopped)
+            var stopped = RecordingWorkerStopOutcome.TimedOut;
+            try { stopped = await TryStopTvAIrEpgRecProcessAsync(session, session.ReservationId).ConfigureAwait(false); } catch { }
+            if (stopped != RecordingWorkerStopOutcome.Exited)
             {
                 try { await KillProcessTreeAsync(session.ProcessId, session.ReservationId).ConfigureAwait(false); } catch { }
             }
@@ -10515,7 +10487,7 @@ private readonly ReservationStore _store;
                 RegisterRecordingResourceReleaseQuarantine(session);
 
             _log.Add("REC_START_ABORT_CLEANUP", $"R{session.ReservationId}",
-                $"result={(result.Complete ? "COMPLETE" : "PARTIAL_FAILURE")} pid={session.ProcessId} gracefulStop={stopped} " +
+                $"result={(result.Complete ? "COMPLETE" : "PARTIAL_FAILURE")} pid={session.ProcessId} gracefulStop={stopped == RecordingWorkerStopOutcome.Exited} " +
                 $"workerGone={result.WorkerIdentityGone} leaseReleaseCompleted={result.LeaseReleaseCompleted} " +
                 $"tuner={LogTextContract.TrimOrDash(session.Lease.Name)} did={session.Lease.Did} poolLeaseId={session.Lease.PoolLeaseId} generation={session.Lease.OccupancyGeneration} " +
                 "rule=recording_lifecycle_cas_contract");
@@ -11071,14 +11043,16 @@ private readonly ReservationStore _store;
         long OutputGapDelta,
         long OutputSameCcMismatchDelta,
         long OutputSyncDelta,
-        long BytesDelta);
+        long BytesDelta,
+        string? PreviousAt);
 
     private sealed record ActiveGroupContext(string Group, int Count, string Names, string Dids);
 
     private void LogRecordingWorkerRuntimeTimeline(int rid, string service, string title, string group, RecordingWorkerOutcome outcome)
     {
         var context = BuildActiveRecordingGroupContext(group);
-        var samples = ReadRuntimeStatsSamples(outcome.RuntimeStatsPath, 4096);
+        const int sampleLimit = 4096;
+        var samples = ReadRuntimeStatsSamples(outcome.RuntimeStatsPath, sampleLimit + 1);
         if (samples.Count == 0)
         {
             _log.Add("REC_DROP_TIMELINE_SUMMARY", $"R{rid}",
@@ -11090,6 +11064,12 @@ private readonly ReservationStore _store;
         }
 
         var deltas = BuildRuntimeStatsDeltas(samples);
+        // Keep one preceding snapshot while calculating the bounded window deltas.
+        if (samples.Count > sampleLimit)
+        {
+            samples.RemoveAt(0);
+            deltas.RemoveAt(0);
+        }
         RuntimeStatsDelta? firstDrop = deltas.FirstOrDefault(d => d.RawDropDelta > 0 || d.RawCcDelta > 0 || d.OutputDropDelta > 0 || d.OutputCcDelta > 0 || d.OutputSyncDelta > 0);
         RuntimeStatsDelta? lastDrop = deltas.LastOrDefault(d => d.RawDropDelta > 0 || d.RawCcDelta > 0 || d.OutputDropDelta > 0 || d.OutputCcDelta > 0 || d.OutputSyncDelta > 0);
         RuntimeStatsDelta maxOutputDrop = deltas.OrderByDescending(d => d.OutputDropDelta).ThenByDescending(d => d.OutputCcDelta).First();
@@ -11097,14 +11077,12 @@ private readonly ReservationStore _store;
         var first = samples.First();
         var final = samples.Last();
         var secondsToFirstDrop = (firstDrop?.Sample.AtTime is DateTime fd && first.AtTime is DateTime st) ? (int)Math.Round((fd - st).TotalSeconds) : -1;
-        var dropWithinFirst30s = secondsToFirstDrop >= 0 && secondsToFirstDrop <= 30;
         var dropActive = final.RawContinuityDrops > 0 || final.RawContinuityErrors > 0 || final.OutputContinuityDrops > 0 || final.OutputContinuityErrors > 0 || final.OutputSyncErrors > 0;
 
-        var timelineClassification = ClassifyDropTimeline(outcome, samples, deltas, firstDrop, lastDrop, secondsToFirstDrop);
         _log.Add("REC_DROP_TIMELINE_SUMMARY", $"R{rid}",
-            $"service={LogTextContract.TrimOrDash(service)} title={LogTextContract.TruncateWithDots(title, 80)} timelineClass={timelineClassification.ClassName} phase={timelineClassification.Phase} severity={timelineClassification.Severity} userMeaning={timelineClassification.UserMeaning} action={timelineClassification.Action} verdict={LogTextContract.TrimOrDash(outcome.QualityVerdict)} " +
-            $"samples={samples.Count} firstAt={LogTextContract.TrimOrDash(first.At)} firstDropAt={LogTextContract.TrimOrDash(firstDrop?.Sample.At)} lastDropAt={LogTextContract.TrimOrDash(lastDrop?.Sample.At)} " +
-            $"secondsToFirstDrop={(secondsToFirstDrop >= 0 ? secondsToFirstDrop.ToString() : "-")} dropWithinFirst30s={dropWithinFirst30s} dropActive={dropActive} " +
+            $"service={LogTextContract.TrimOrDash(service)} title={LogTextContract.TruncateWithDots(title, 80)} verdict={LogTextContract.TrimOrDash(outcome.QualityVerdict)} " +
+            $"samples={samples.Count} sampleWindow=tail sampleLimit={sampleLimit} firstAt={LogTextContract.TrimOrDash(first.At)} firstDropAt={LogTextContract.TrimOrDash(firstDrop?.Sample.At)} lastDropAt={LogTextContract.TrimOrDash(lastDrop?.Sample.At)} " +
+            $"secondsToFirstDrop={(secondsToFirstDrop >= 0 ? secondsToFirstDrop.ToString() : "-")} dropActive={dropActive} " +
             $"maxOutputDropDelta={maxOutputDrop.OutputDropDelta} maxOutputDropAt={LogTextContract.TrimOrDash(maxOutputDrop.Sample.At)} maxOutputCcDelta={maxOutputDrop.OutputCcDelta} " +
             $"maxRawDropDelta={maxRawDrop.RawDropDelta} maxRawDropAt={LogTextContract.TrimOrDash(maxRawDrop.Sample.At)} maxRawCcDelta={maxRawDrop.RawCcDelta} " +
             $"finalInputRawDrops={final.RawContinuityDrops} finalInputRawCcErrors={final.RawContinuityErrors} finalInputRawSyncErrors={final.RawSyncErrors} finalInputRawScrambled={final.RawScrambledPackets} " +
@@ -11128,7 +11106,7 @@ private readonly ReservationStore _store;
             var d = item.Delta;
             var x = d.Sample;
             _log.Add("TVAIREPGREC_RUNTIME_STATS", $"R{rid}",
-                $"sample={item.Label} at={LogTextContract.TrimOrDash(x.At)} service={LogTextContract.TrimOrDash(service)} title={LogTextContract.TruncateWithDots(title, 60)} " +
+                $"sample={item.Label} at={LogTextContract.TrimOrDash(x.At)} deltaFromAt={LogTextContract.TrimOrDash(d.PreviousAt)} deltaBasis=previous_valid_snapshot service={LogTextContract.TrimOrDash(service)} title={LogTextContract.TruncateWithDots(title, 60)} " +
                 $"inputRawPackets={x.RawPackets} inputRawDrops={x.RawContinuityDrops} inputRawDropDelta={d.RawDropDelta} inputRawCcErrors={x.RawContinuityErrors} inputRawCcDelta={d.RawCcDelta} inputRawGapEvents={x.RawContinuityGapEvents} inputRawGapDelta={d.RawGapDelta} inputRawSameCcMismatch={x.RawSameCcContentMismatches} inputRawSameCcMismatchDelta={d.RawSameCcMismatchDelta} inputRawDuplicates={x.RawDuplicatePackets} inputRawDiscontinuityResets={x.RawDiscontinuityResets} inputRawTei={x.RawTransportErrors} inputRawSyncErrors={x.RawSyncErrors} inputRawScrambled={x.RawScrambledPackets} " +
                 $"outputPackets={x.OutputPackets} outputDrops={x.OutputContinuityDrops} outputDropDelta={d.OutputDropDelta} outputCcErrors={x.OutputContinuityErrors} outputCcDelta={d.OutputCcDelta} outputGapEvents={x.OutputContinuityGapEvents} outputGapDelta={d.OutputGapDelta} outputSameCcMismatch={x.OutputSameCcContentMismatches} outputSameCcMismatchDelta={d.OutputSameCcMismatchDelta} outputDuplicates={x.OutputDuplicatePackets} outputDiscontinuityResets={x.OutputDiscontinuityResets} outputTei={x.OutputTransportErrors} outputSyncErrors={x.OutputSyncErrors} outputSyncDelta={d.OutputSyncDelta} outputScrambled={x.OutputScrambledPackets} outputTargetMediaScrambled={x.OutputTargetMediaScrambledPackets} " +
                 $"bytesWritten={x.BytesWritten} bytesDelta={d.BytesDelta} rawLayerMeaning=pre_write_input_observation outputLayerMeaning=recorded_file_integrity group={LogTextContract.TrimOrDash(context.Group)} groupRecordingCount={context.Count} groupTuners={LogTextContract.TrimOrDash(context.Names)} groupDids={LogTextContract.TrimOrDash(context.Dids)} " +
@@ -11148,94 +11126,6 @@ private readonly ReservationStore _store;
         var names = groupActive.Count == 0 ? "-" : string.Join(",", groupActive.Select(x => x.Lease.Name));
         var dids = groupActive.Count == 0 ? "-" : string.Join(",", groupActive.Select(x => x.Lease.Did));
         return new ActiveGroupContext(effectiveGroup, groupActive.Count, names, dids);
-    }
-
-    private void LogRecordingWorkerQualityCorrelation(
-        int rid,
-        string service,
-        string title,
-        RecordingWorkerQualityClassification quality,
-        RecordingWorkerOutcome outcome,
-        ActiveGroupContext context,
-        string tunerName,
-        string did)
-    {
-        var outputDrops = ParseLogLong(outcome.OutputContinuityDrops);
-        var outputCc = ParseLogLong(outcome.OutputContinuityErrors);
-        var outputSync = ParseLogLong(outcome.OutputSyncErrors);
-        var outputScrambled = ParseLogLong(outcome.OutputScrambledPackets);
-        var targetMediaScrambled = ParseLogLong(outcome.OutputTargetMediaScrambledPackets);
-        var rawDrops = ParseLogLong(outcome.RawContinuityDrops);
-        var rawCc = ParseLogLong(outcome.RawContinuityErrors);
-        var rawSync = ParseLogLong(outcome.RawSyncErrors);
-        var rawScrambled = ParseLogLong(outcome.RawScrambledPackets);
-        var outputDamage = outputDrops + outputCc + outputSync + targetMediaScrambled;
-        var rawNoise = rawDrops + rawCc + rawSync + rawScrambled;
-        var correlation = ClassifyDropCorrelation(quality, outputDamage, rawNoise, context.Count);
-
-        _log.Add("REC_QUALITY_CORRELATION", $"R{rid}",
-            $"service={LogTextContract.TrimOrDash(service)} title={LogTextContract.TruncateWithDots(title, 80)} " +
-            $"correlationClass={correlation.ClassName} priority={correlation.Priority} axis={correlation.Axis} userMeaning={correlation.UserMeaning} action={correlation.Action} " +
-            $"qualityClass={quality.ClassName} qualitySeverity={quality.Severity} group={LogTextContract.TrimOrDash(context.Group)} tuner={LogTextContract.TrimOrDash(tunerName)} did={LogTextContract.TrimOrDash(did)} concurrentSameGroupRecordings={context.Count} concurrentSameGroupTuners={LogTextContract.TrimOrDash(context.Names)} concurrentSameGroupDids={LogTextContract.TrimOrDash(context.Dids)} " +
-            $"outputDamageScore={outputDamage} outputDrops={LogTextContract.TrimOrDash(outcome.OutputContinuityDrops)} outputCcErrors={LogTextContract.TrimOrDash(outcome.OutputContinuityErrors)} outputSyncErrors={LogTextContract.TrimOrDash(outcome.OutputSyncErrors)} outputScrambled={LogTextContract.TrimOrDash(outcome.OutputScrambledPackets)} outputTargetMediaScrambled={LogTextContract.TrimOrDash(outcome.OutputTargetMediaScrambledPackets)} " +
-            $"rawNoiseScore={rawNoise} inputRawDrops={LogTextContract.TrimOrDash(outcome.RawContinuityDrops)} inputRawCcErrors={LogTextContract.TrimOrDash(outcome.RawContinuityErrors)} inputRawSyncErrors={LogTextContract.TrimOrDash(outcome.RawSyncErrors)} inputRawScrambled={LogTextContract.TrimOrDash(outcome.RawScrambledPackets)} " +
-            $"rule=release_contract");
-    }
-
-    private static DropCorrelationClassification ClassifyDropCorrelation(
-        RecordingWorkerQualityClassification quality,
-        long outputDamage,
-        long rawNoise,
-        int concurrentSameGroupRecordings)
-    {
-        if (string.Equals(quality.Severity, "FAIL", StringComparison.OrdinalIgnoreCase))
-        {
-            return new DropCorrelationClassification(
-                "FAIL_OUTPUT_OR_BRIDGE",
-                "HIGH",
-                "recorder_or_output_integrity",
-                "recording_result_requires_investigation",
-                "inspect_bridge_response_and_output_ts");
-        }
-
-        if (string.Equals(quality.ClassName, "WARN_NON_TARGET_OUTPUT_SCRAMBLED", StringComparison.OrdinalIgnoreCase))
-        {
-            return new DropCorrelationClassification(
-                "WARN_NON_TARGET_OUTPUT_SCRAMBLE_ONLY",
-                "LOW",
-                "non_target_or_psi_si_output_diagnostic",
-                "target_service_media_clear_non_target_scramble_observed",
-                "observe_without_recording_failure");
-        }
-
-        if (outputDamage > 0)
-        {
-            var axis = concurrentSameGroupRecordings >= 2 ? "same_group_parallel_recording" : "single_recording_or_device_specific";
-            var priority = outputDamage >= 50 ? "HIGH" : "MEDIUM";
-            return new DropCorrelationClassification(
-                concurrentSameGroupRecordings >= 2 ? "WARN_OUTPUT_DAMAGE_WITH_PARALLEL_LOAD" : "WARN_OUTPUT_DAMAGE_SINGLE_OR_DEVICE",
-                priority,
-                axis,
-                "recorded_file_has_real_drop_or_cc_error",
-                "compare_same_did_single_vs_parallel_recording");
-        }
-
-        if (rawNoise > 0)
-        {
-            return new DropCorrelationClassification(
-                "OK_RAW_INPUT_NOISE_ONLY",
-                "LOW",
-                "raw_input_observation_only",
-                "raw_input_noise_was_not_written_to_recorded_output",
-                "observe_without_recovery");
-        }
-
-        return new DropCorrelationClassification(
-            "OK_CLEAN_OUTPUT",
-            "LOW",
-            "none",
-            "no_recording_quality_issue_detected",
-            "none");
     }
 
     private static List<RuntimeStatsSample> ReadRuntimeStatsSamples(string? path, int maxLines)
@@ -11277,7 +11167,7 @@ private readonly ReservationStore _store;
         try
         {
             // 正規契約は1サンプル=1物理行のJSONL。現行生成物はこの経路で読む。
-            foreach (var line in File.ReadLines(path).Take(maxLines))
+            foreach (var line in JsonlTailReader.Read(path, maxLines))
             {
                 if (string.IsNullOrWhiteSpace(line)) continue;
                 try
@@ -11287,8 +11177,8 @@ private readonly ReservationStore _store;
                 }
                 catch (JsonException)
                 {
-                    result.Clear();
-                    break;
+                    // A truncated append must not discard other valid snapshots. Deltas
+                    // span consecutive valid snapshots and retain their actual baseline time.
                 }
             }
 
@@ -11319,17 +11209,16 @@ private readonly ReservationStore _store;
                 Math.Max(0, s.OutputContinuityGapEvents - (prev?.OutputContinuityGapEvents ?? 0)),
                 Math.Max(0, s.OutputSameCcContentMismatches - (prev?.OutputSameCcContentMismatches ?? 0)),
                 Math.Max(0, s.OutputSyncErrors - (prev?.OutputSyncErrors ?? 0)),
-                Math.Max(0, s.BytesWritten - (prev?.BytesWritten ?? 0))));
+                Math.Max(0, s.BytesWritten - (prev?.BytesWritten ?? 0)),
+                prev?.At));
             prev = s;
         }
         return list;
     }
 
-    private sealed record RecordingWorkerQualityClassification(string ClassName, string Severity, string UserMeaning, string Action);
+    private sealed record RecordingWorkerQualityClassification(string ClassName, string Severity, string UserMeaning);
 
-    private sealed record DropCorrelationClassification(string ClassName, string Priority, string Axis, string UserMeaning, string Action);
 
-    private sealed record DropTimelineClassification(string ClassName, string Phase, string Severity, string UserMeaning, string Action);
 
     private static RecordingWorkerQualityClassification ClassifyRecordingWorkerQuality(
         RecordingWorkerOutcome outcome,
@@ -11356,15 +11245,13 @@ private readonly ReservationStore _store;
                 return new RecordingWorkerQualityClassification(
                     "WARN_RESPONSE_MISSING_BUT_RECORDING_EVIDENCE_CLEAR",
                     "WARN",
-                    "worker_response_missing_but_recording_structure_and_runtime_output_evidence_are_valid",
-                    "keep_completed_with_response_missing_warning_and_preserve_runtime_evidence");
+                    "worker_response_missing_but_recording_structure_and_runtime_output_evidence_are_valid");
             }
 
             return new RecordingWorkerQualityClassification(
                 "FAIL_RESPONSE_MISSING_RECORDING_EVIDENCE_INSUFFICIENT",
                 "FAIL",
-                "worker_response_missing_and_recording_completion_evidence_not_sufficient",
-                "preserve_runtime_evidence_and_investigate_recording_failure");
+                "worker_response_missing_and_recording_completion_evidence_not_sufficient");
         }
 
         if (!outcome.Success)
@@ -11374,15 +11261,13 @@ private readonly ReservationStore _store;
                 return new RecordingWorkerQualityClassification(
                     "WARN_WORKER_NG_BUT_RECORDING_EVIDENCE_CLEAR",
                     "WARN",
-                    "worker_reported_failure_but_recording_structure_and_runtime_output_evidence_are_valid",
-                    "keep_completed_with_worker_warning_and_preserve_runtime_evidence");
+                    "worker_reported_failure_but_recording_structure_and_runtime_output_evidence_are_valid");
             }
 
             return new RecordingWorkerQualityClassification(
                 "FAIL_WORKER_NG_RECORDING_EVIDENCE_INSUFFICIENT",
                 "FAIL",
-                "worker_reported_failure_and_recording_completion_evidence_not_sufficient",
-                "preserve_runtime_evidence_and_investigate_recorder_summary");
+                "worker_reported_failure_and_recording_completion_evidence_not_sufficient");
         }
 
         if (targetMediaScrambled > 0)
@@ -11390,8 +11275,7 @@ private readonly ReservationStore _store;
             return new RecordingWorkerQualityClassification(
                 "FAIL_TARGET_MEDIA_SCRAMBLED",
                 "FAIL",
-                "recorded_target_service_media_contains_scrambled_packets",
-                "investigate_b25_card_reader_or_target_service_selection");
+                "recorded_target_service_media_contains_scrambled_packets");
         }
 
         if (outputScrambled > 0)
@@ -11399,8 +11283,7 @@ private readonly ReservationStore _store;
             return new RecordingWorkerQualityClassification(
                 "WARN_NON_TARGET_OUTPUT_SCRAMBLED",
                 "WARN",
-                "recorded_target_media_is_clear_but_non_target_or_psi_si_output_scramble_was_observed",
-                "keep_completed_and_observe_scramble_count");
+                "recorded_target_media_is_clear_but_non_target_or_psi_si_output_scramble_was_observed");
         }
 
         if (outputDrops > 0 || outputCc > 0 || outputSync > 0)
@@ -11408,8 +11291,7 @@ private readonly ReservationStore _store;
             return new RecordingWorkerQualityClassification(
                 "WARN_OUTPUT_TRANSPORT_DAMAGE",
                 "WARN",
-                "recorded_file_clear_but_transport_drop_detected_not_immediate_failure",
-                "observe_drop_count_and_compare_same_tuner_over_time");
+                "recorded_file_clear_but_transport_drop_detected_not_immediate_failure");
         }
 
         if (rawHasOnlyInputNoise)
@@ -11417,95 +11299,13 @@ private readonly ReservationStore _store;
             return new RecordingWorkerQualityClassification(
                 "OK_OUTPUT_CLEAR_RAW_INPUT_WARN",
                 "OK",
-                "recorded_file_clear_raw_input_had_transient_noise",
-                "observe_only_no_auto_recovery");
+                "recorded_file_clear_raw_input_had_transient_noise");
         }
 
         return new RecordingWorkerQualityClassification(
             "OK_OUTPUT_CLEAR",
             "OK",
-            "recorded_file_clear",
-            "none");
-    }
-
-    private static DropTimelineClassification ClassifyDropTimeline(
-        RecordingWorkerOutcome outcome,
-        IReadOnlyList<RuntimeStatsSample> samples,
-        IReadOnlyList<RuntimeStatsDelta> deltas,
-        RuntimeStatsDelta? firstDrop,
-        RuntimeStatsDelta? lastDrop,
-        int secondsToFirstDrop)
-    {
-        if (samples.Count == 0 || deltas.Count == 0)
-        {
-            return new DropTimelineClassification(
-                "UNKNOWN_TIMELINE_MISSING",
-                "unknown",
-                "UNKNOWN",
-                "runtime_stats_missing",
-                "check_runtime_stats_emission");
-        }
-
-        var final = samples[^1];
-        var outputDamage = final.OutputContinuityDrops > 0 || final.OutputContinuityErrors > 0 || final.OutputSyncErrors > 0 || final.OutputTargetMediaScrambledPackets > 0;
-        var rawNoise = final.RawContinuityDrops > 0 || final.RawContinuityErrors > 0 || final.RawSyncErrors > 0 || final.RawScrambledPackets > 0;
-        var anyOutputDelta = deltas.Any(d => d.OutputDropDelta > 0 || d.OutputCcDelta > 0 || d.OutputSyncDelta > 0);
-        var anyRawDelta = deltas.Any(d => d.RawDropDelta > 0 || d.RawCcDelta > 0);
-
-        if (final.OutputTargetMediaScrambledPackets > 0)
-        {
-            return new DropTimelineClassification(
-                "FAIL_TARGET_MEDIA_SCRAMBLED_TIMELINE",
-                ClassifyDropPhase(secondsToFirstDrop, firstDrop, lastDrop),
-                "FAIL",
-                "recorded_target_media_scrambled_detected",
-                "investigate_descramble_route");
-        }
-
-        if (final.OutputScrambledPackets > 0)
-        {
-            return new DropTimelineClassification(
-                "WARN_NON_TARGET_OUTPUT_SCRAMBLED_TIMELINE",
-                ClassifyDropPhase(secondsToFirstDrop, firstDrop, lastDrop),
-                "WARN",
-                "non_target_or_psi_si_output_scramble_detected_target_media_clear",
-                "observe_only_no_recording_failure");
-        }
-
-        if (outputDamage || anyOutputDelta)
-        {
-            return new DropTimelineClassification(
-                "WARN_OUTPUT_DAMAGE_TIMELINE",
-                ClassifyDropPhase(secondsToFirstDrop, firstDrop, lastDrop),
-                "WARN",
-                "recorded_output_error_detected",
-                "compare_tuner_overlap_and_pt3_load");
-        }
-
-        if (rawNoise || anyRawDelta)
-        {
-            return new DropTimelineClassification(
-                secondsToFirstDrop >= 0 && secondsToFirstDrop <= 30 ? "OK_RAW_STARTUP_TRANSIENT" : "OK_RAW_INPUT_ONLY_WARN",
-                ClassifyDropPhase(secondsToFirstDrop, firstDrop, lastDrop),
-                "OK",
-                "raw_input_noise_not_committed_to_output",
-                "observe_only_no_auto_recovery");
-        }
-
-        return new DropTimelineClassification(
-            "OK_NO_DROP",
-            "none",
-            "OK",
-            "no_drop_or_cc_error_detected",
-            "none");
-    }
-
-    private static string ClassifyDropPhase(int secondsToFirstDrop, RuntimeStatsDelta? firstDrop, RuntimeStatsDelta? lastDrop)
-    {
-        if (firstDrop is null) return "none";
-        if (secondsToFirstDrop >= 0 && secondsToFirstDrop <= 30) return "startup_first_30s";
-        if (firstDrop.Sample.At == lastDrop?.Sample.At) return "single_point";
-        return "during_recording";
+            "recorded_file_clear");
     }
 
     private static long ParseLogLong(string? value)
@@ -12068,8 +11868,17 @@ internal sealed class ChainControlState
     }
 }
 
+internal sealed record RecordingStopRequest(ReservationStatus FinalStatus,
+    bool SuppressPostStopMaintenance, bool PreserveRecordingLifecycleForRecovery);
+
 internal sealed class RecordingSession
 {
+    private RecordingStopRequest? pendingStopRequest;
+    internal RecordingWorkerShutdown Shutdown { get; } = new();
+    internal RecordingStopRequest? PendingStopRequest => Volatile.Read(ref pendingStopRequest);
+    internal void RetainPendingStopRequest(RecordingStopRequest request)
+        => Interlocked.CompareExchange(ref pendingStopRequest, request, null);
+    internal void ClearPendingStopRequest() => Interlocked.Exchange(ref pendingStopRequest, null);
     private int finalizationState;
     // PROVISIONAL_SESSION_STATE_INVARIANT:
     // 正式録画昇格とabort cleanupは同じ暫定sessionから排他的に分岐する。

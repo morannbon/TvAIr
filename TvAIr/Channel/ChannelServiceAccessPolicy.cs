@@ -19,7 +19,10 @@ public sealed class ChannelServiceAccessPolicy
     }
 
     public ChannelServiceAccessSnapshot Capture()
-        => new(_loader.Load(), _loader.CaptureConfiguredTuners());
+    {
+        var tuners = _loader.CaptureConfiguredTuners();
+        return new(_loader.Load(tuners), tuners);
+    }
 }
 
 /// <summary>
@@ -47,7 +50,7 @@ public sealed class ChannelServiceAccessSnapshot
     public bool IsAvailableForDisplay(ushort nid, ushort tsid, ushort sid)
         => _displayServices.Value.Contains(new(nid, tsid, sid));
     public bool IsAvailableForRecording(ushort nid, ushort tsid, ushort sid)
-        => IsOperationalForConfiguredRecordingTuners(nid, tsid, sid, _configuredTuners);
+        => TryResolveRecordingAdmission(nid, tsid, sid, out _, out _);
     public bool IsAvailableForRecording(Reservation reservation)
         => reservation.Source == ReservationSource.Epg || IsAvailableForRecording(reservation.NetworkId, reservation.TransportStreamId, reservation.ServiceId);
     /// <summary>
@@ -299,13 +302,6 @@ public sealed class ChannelServiceAccessSnapshot
     public bool TryResolveRecordingAdmission(
         ushort networkId, ushort transportStreamId, ushort serviceId,
         out string serviceName, out string channelArgument)
-        => TryResolveRecordingAdmission(networkId, transportStreamId, serviceId,
-            _configuredTuners, out serviceName, out channelArgument);
-
-    public bool TryResolveRecordingAdmission(
-        ushort networkId, ushort transportStreamId, ushort serviceId,
-        IEnumerable<TunerProfileDto> configuredTuners,
-        out string serviceName, out string channelArgument)
     {
         serviceName = string.Empty;
         channelArgument = string.Empty;
@@ -321,7 +317,7 @@ public sealed class ChannelServiceAccessSnapshot
         var service = new BroadcastServiceKey(networkId, transportStreamId, serviceId);
         if (!service.IsValid || _channels.BonDriverRoutes is not { } catalog)
             return false;
-        foreach (var tuner in configuredTuners)
+        foreach (var tuner in _configuredTuners)
         {
             if (!TryResolveConfiguredRecordingRoute(tuner, catalog, service, out var route))
                 continue;
@@ -380,27 +376,6 @@ public sealed class ChannelServiceAccessSnapshot
         return HasConfiguredRecordingRoute(configuredTuners, catalog, service);
     }
 
-    /// <summary>
-    /// Recording eligibility using persisted tuner configuration, rather than
-    /// physical runtime profiles. This does not acquire a physical tuner.
-    /// </summary>
-    public bool IsOperationalForConfiguredRecordingTuners(
-        ushort networkId, ushort transportStreamId, ushort serviceId,
-        IEnumerable<TunerProfileDto> configuredTuners)
-    {
-        if (IsOperational(networkId, transportStreamId, serviceId))
-            return true;
-        if (GetEligibility(networkId, transportStreamId, serviceId) == ChannelServiceEligibility.Disabled
-            || _channels.BonDriverRoutes is not { } catalog)
-            return false;
-        var service = new BroadcastServiceKey(networkId, transportStreamId, serviceId);
-        if (!service.IsValid)
-            return false;
-        return HasConfiguredRecordingRoute(configuredTuners, catalog, service);
-    }
-
-    // The two callers retain their distinct enabled/operational early returns.
-    // Only the identical configured-route predicate is shared.
     private static bool HasConfiguredRecordingRoute(
         IEnumerable<TunerProfileDto> configuredTuners,
         BonDriverChannelRouteCatalog catalog,

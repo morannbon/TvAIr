@@ -11,9 +11,9 @@ namespace TvAIr.Core;
 public static class ApplicationExitWatchdog
 {
     private static int _armed;
-    private static readonly TimeSpan GracefulDeadline = TimeSpan.FromSeconds(5);
+    private static readonly TimeSpan GracefulDeadline = TvAIr.Schedule.RecordingWorkerShutdown.IdleExitTimeout;
 
-    public static void Arm(LogRepository log, string source)
+    public static void Arm(LogRepository log, string source, Func<bool>? ownsRecordingResources = null)
     {
         if (Interlocked.Exchange(ref _armed, 1) != 0)
             return;
@@ -21,11 +21,26 @@ public static class ApplicationExitWatchdog
         var safeSource = string.IsNullOrWhiteSpace(source) ? "unknown" : source.Trim();
         var thread = new Thread(() =>
         {
-            Thread.Sleep(GracefulDeadline);
+            var started = System.Diagnostics.Stopwatch.GetTimestamp();
+            var deadline = GracefulDeadline;
+            var previouslyOwned = false;
+            // Keep the ordinary exit allowance after lease release as well, so final
+            // result persistence and subscriber completion are not cut off at release.
+            while (true)
+            {
+                bool owned;
+                try { owned = ownsRecordingResources?.Invoke() == true; }
+                catch { owned = previouslyOwned; }
+                previouslyOwned = owned;
+                var elapsed = System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                deadline = TvAIr.Schedule.RecordingWorkerShutdown.ObserveExitDeadline(elapsed, owned, deadline);
+                if (elapsed >= deadline) break;
+                Thread.Sleep(100);
+            }
             try
             {
                 log.Add("APP_EXIT_WATCHDOG", "FORCE_EXIT",
-                    $"result=DEADLINE_REACHED source={safeSource} deadlineMs={(int)GracefulDeadline.TotalMilliseconds} action=Environment.Exit rule=explicit_app_exit_process_termination_contract");
+                    $"result=DEADLINE_REACHED source={safeSource} elapsedMs={(int)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds} recordingCleanupBoundMs={(int)TvAIr.Schedule.RecordingWorkerShutdown.HostExitTimeout.TotalMilliseconds} action=Environment.Exit rule=explicit_app_exit_process_termination_contract");
             }
             catch { }
 

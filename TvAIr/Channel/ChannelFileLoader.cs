@@ -49,9 +49,11 @@ public sealed class ChannelFileLoader
     /// release_contract: 起動時IOptions固定ではなく、TvAIr.iniの現在値を正とする。
     /// ch2/ChSet 4パスと各ファイルの更新時刻をcache keyに含め、設定変更・ファイル差し替え時は再読込する。
     /// </summary>
-    public ChannelLoadResult Load()
+    public ChannelLoadResult Load() => Load(CaptureConfiguredTuners());
+
+    internal ChannelLoadResult Load(IReadOnlyList<TunerProfileDto> configuredTuners)
     {
-        var snapshot = BuildSnapshot();
+        var snapshot = BuildSnapshot(configuredTuners);
         lock (cacheLock)
         {
             if (cache is not null && cache.Snapshot.Equals(snapshot)) return cache.Result;
@@ -63,7 +65,7 @@ public sealed class ChannelFileLoader
         // after a tuner setting or its .ch2 contents change.
         try
         {
-            result.BonDriverRoutes = BonDriverChannelRouteCatalog.FromConfiguredTuners(ini.GetEffectiveTuners());
+            result.BonDriverRoutes = BonDriverChannelRouteCatalog.FromConfiguredTuners(configuredTuners);
             result.Warnings.AddRange(result.BonDriverRoutes.SourceErrors);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or InvalidDataException)
@@ -114,7 +116,7 @@ public sealed class ChannelFileLoader
         return result;
     }
 
-    private ChannelSettingsSnapshot BuildSnapshot()
+    private ChannelSettingsSnapshot BuildSnapshot(IReadOnlyList<TunerProfileDto> configuredTuners)
     {
         var grCh2 = ini.IsFirstRun ? baseSettings.GrChannelFilePath : ini.GrChannelFilePath;
         var grChSet = ini.IsFirstRun ? baseSettings.GrChSetFilePath : ini.GrChSetFilePath;
@@ -129,7 +131,7 @@ public sealed class ChannelFileLoader
             FileStamp(grChSet),
             FileStamp(bscsCh2),
             FileStamp(bscsChSet),
-            BuildDirectRouteSnapshot(ini.GetEffectiveTuners()));
+            BuildDirectRouteSnapshot(configuredTuners));
     }
 
     // Include tuner identity AND the corresponding channel-table revision in the

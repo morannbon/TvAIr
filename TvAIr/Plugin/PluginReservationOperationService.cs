@@ -43,7 +43,7 @@ internal sealed class PluginReservationOperationService
             var owner = PluginIdentity.Normalize(pluginId);
             var access = _serviceAccess.Capture();
             var admissible = access.TryResolveRecordingAdmission(draft.NetworkId,
-                draft.TransportStreamId, draft.ServiceId, _ini.GetEffectiveTuners(),
+                draft.TransportStreamId, draft.ServiceId,
                 out var resolvedServiceName, out var resolvedChannelArgument);
             if (!admissible)
             {

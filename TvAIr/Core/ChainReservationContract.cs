@@ -19,10 +19,10 @@
 /// 7. physical capture喪失時の復旧は通常の中断録画復旧契約へ戻す。チェーン専用の別worker/別Tuner救済経路を作らない。
 /// 8. 設定の無効化は保存済みprevious/rootを変更せず、実効チェーン投影だけを停止する。
 ///    OFF中の未開始予約は独立して共通割当され、ON時は同一の保存済み連結がそのまま再適用される。
-///    OFFより前に開始したshared captureのrootのみ完走させ、他rootには継続を広げない。
+///    OFFより前に開始したshared captureと、移管後の現在ownerの保存rootのみ完走させ、他rootには継続を広げない。
 /// 9. 既存のprevious/rootリンクは先祖予約のCompleted/Cancelled等の状態遷移だけでは消失しない。
 ///    新規チェーン作成には有効な先行予約が必要だが、既存チェーンの子は自身の有効状態と保存済み構造で評価する。
-///    明示取消/手動停止/削除だけが保存トポロジーを変更する。設定OFFは変更しない。
+///    明示取消/手動停止/削除と、自動方式の観測時刻に基づく分割で保存トポロジーを変更する。設定OFFは変更しない。
 /// 10. 正本の継ぎ目は Reservation topology → FinalConflictPlan → active ActualTuner/lease/PID → chain control → worker deadline の順で固定する。
 ///    topology mutation後はactive control/lifetimeを同じcanonical topologyへ再収束させ、その後に共通割当を再評価する。
 /// 判定条件、保存トポロジー、割当、競合伝播、取消、設定OFF投影、時間追従、segment境界、owner移管、物理寿命、復旧は一つの契約として扱う。

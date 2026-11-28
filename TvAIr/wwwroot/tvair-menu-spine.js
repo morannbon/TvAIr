@@ -1,6 +1,6 @@
 /* TvAIr Menu Spine release_contract
    Windows-style Web menu projection: hamburger/page/context share one command tree and one lifecycle.
-   Tray is Host-owned by TrayIconService/NotifyIcon.ContextMenuStrip and is intentionally outside this Web spine.
+   Tray is Host-owned by TrayIconService/dedicated popup STA and is intentionally outside this Web spine.
    Page-local onclick menu fallbacks are removed. Help opens as a separate tab from every Web menu surface.
    Manual EPG run uses the shared scope-based Web request contract. */
 (function(){
@@ -74,7 +74,7 @@
     try{
       const path = String(window.location && window.location.pathname || '/');
       if(!path || path.charAt(0) !== '/' || path.indexOf('//') === 0) return '/';
-      if(/^\/(api|plugin-menu|plugin-menu-info|plugin-window)/i.test(path)) return '/';
+      if(/^\/(api|plugin-menu|plugin-menu-info|plugin-window)\b/i.test(path)) return '/';
       const search = String(window.location && window.location.search || '');
       const hash = String(window.location && window.location.hash || '');
       const local = path + search + hash;

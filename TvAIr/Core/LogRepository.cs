@@ -182,6 +182,7 @@ public sealed class LogRepository
         if (ev == "RESERVATION_PIPELINE_AUDIT" && !msg.Contains("result=FAILED", StringComparison.OrdinalIgnoreCase)) return true;
         if (ev == "TUNER_PIPELINE_AUDIT" && !msg.Contains("result=FAILED", StringComparison.OrdinalIgnoreCase)) return true;
         if (ev == "RECORD_FILENAME_PIPELINE_AUDIT" && !msg.Contains("result=FAILED", StringComparison.OrdinalIgnoreCase)) return true;
+        if (ev == "PRE_REC_EPG_COMPLETED") return false;
         if (ev.StartsWith("PRE_REC_EPG", StringComparison.OrdinalIgnoreCase)
             || ev.StartsWith("PRE_REC_PRETUNE", StringComparison.OrdinalIgnoreCase)) return true;
         if (ev == "EPG_TUNER_BUSY" || ev == "EPG_TUNER_WAIT") return true;

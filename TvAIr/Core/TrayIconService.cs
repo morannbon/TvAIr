@@ -253,7 +253,8 @@ public sealed class TrayIconService : IDisposable
         }
         catch { }
 
-        ApplicationExitWatchdog.Arm(_log, source);
+        ApplicationExitWatchdog.Arm(_log, source,
+            () => _tunerPool.GetStatus().Any(slot => slot.UsageKind == TunerUsageKind.Recording));
         try
         {
             _applicationLifetime.StopApplication();

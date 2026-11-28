@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Text;
 using System.Security.Cryptography;
 using Microsoft.Data.Sqlite;
@@ -411,6 +411,20 @@ public sealed class ReservationStore
 
     // The caller has proved exact Worker exit. Keep logical recovery/receipt inputs until
     // settled. A never-started planned row has no logical owner of this exited capture.
+    // A released TS is not evidence that its live Host has consumed Worker diagnostics.
+    internal static bool HasRecordingRuntimeConsumer(Database database, int reservationId, bool ownerHostAlive)
+    {
+        if (!ownerHostAlive) return false;
+        using var con = database.Open();
+        using var read = con.CreateCommand();
+        read.CommandText = "SELECT status,chain_stop_receipt,chain_finalization_receipt FROM reservations WHERE id=$id";
+        read.Parameters.AddWithValue("$id", reservationId);
+        using var row = read.ExecuteReader();
+        if (!row.Read()) return true;
+        return row.GetString(0) is "starting" or "recording" or "stopping"
+            || (!row.IsDBNull(1) && !string.IsNullOrWhiteSpace(row.GetString(1)))
+            || (!row.IsDBNull(2) && !string.IsNullOrWhiteSpace(row.GetString(2)));
+    }
     internal static bool IsControlRecoverySettled(Database database, int reservationId, bool ownerHostAlive)
     {
         using var con = database.Open();using var read = con.CreateCommand();
@@ -3272,115 +3286,58 @@ WHERE id = $id
     }
 
     /// <summary>
-    /// 録画中前段の正式な時間追従を、前段と未開始の線形チェーン未来側へ同一トランザクションで反映する。
-    /// CHAIN_FOLLOW_SERIES_ATOMIC_INVARIANT:
-    /// 前段EndTimeだけ、または一部memberだけが保存された中間状態を公開しない。
-    /// 未来memberは前段EndのdeltaをStart/Endへ同量適用し、各番組尺とチェーン隣接関係を維持する。
-    /// 各member自身の実EITが得られた場合は、呼出元がこのatomic commit後に通常のEventIdentity追従を行い、実観測値へ収束させる。
-    /// CHAIN_FOLLOW_SERIES_CAS_INVARIANT:
-    /// 前段はRecording、未来memberはScheduled/Enabled/UserChain、同一service identity、保存済みprevious/root、DataVersion一致を全件検証する。
-    /// 1件でも不一致なら全体をrollbackし、古いfollow snapshotで部分更新しない。
+    /// 各番組自身の観測時刻と自動チェーンの分割を同一トランザクションで確定する。
+    /// 全構成員の世代・状態・保存リンクが一致する場合だけ反映する。
+    /// Workerが準備済みの境界は所有権移行まで維持し、後続番組の時刻を推測で移動しない。
     /// </summary>
-    public bool UpdateRecordingFollowChainSeriesAtomic(
-        int predecessorId,
-        long expectedPredecessorDataVersion,
-        DateTime predecessorStart,
-        DateTime predecessorEnd,
-        IReadOnlyList<Reservation> expectedSuccessors,
-        TimeSpan boundaryDelta)
+    // Observed programme times and automatic-chain partition are committed as one snapshot.
+    public bool ApplyObservedChainTimesAtomic(IReadOnlyList<Reservation> expected,
+        IReadOnlyList<EpgEvent> observed, bool automatic, IReadOnlySet<int> preparedChildren,
+        Action<bool> committed)
     {
-        if (expectedSuccessors.Count == 0)
-            return false;
-
-        var beforePredecessor = GetById(predecessorId);
-        if (beforePredecessor is null || beforePredecessor.DataVersion != expectedPredecessorDataVersion)
-            return false;
-
-        var beforeSuccessors = expectedSuccessors.ToDictionary(x => x.Id);
+        if (expected.Count == 0) return false;
         using var con = db.Open();
-        using var tx = con.BeginTransaction();
-        var now = DateTime.Now.ToString("O");
-
-        using (var predecessor = con.CreateCommand())
-        {
-            predecessor.Transaction = tx;
-            predecessor.CommandText = """
-                UPDATE reservations
-                SET start_time = $start,
-                    end_time = $end,
-                    data_version = data_version + 1,
-                    updated_at = $now
-                WHERE id = $id
-                  AND status = 'recording'
-                  AND is_enabled = 1
-                  AND data_version = $dataVersion;
-                """;
-            predecessor.Parameters.AddWithValue("$start", predecessorStart.ToString("O"));
-            predecessor.Parameters.AddWithValue("$end", predecessorEnd.ToString("O"));
-            predecessor.Parameters.AddWithValue("$now", now);
-            predecessor.Parameters.AddWithValue("$id", predecessorId);
-            predecessor.Parameters.AddWithValue("$dataVersion", expectedPredecessorDataVersion);
-            if (predecessor.ExecuteNonQuery() != 1)
-            {
-                tx.Rollback();
+        using var tx = con.BeginTransaction(System.Data.IsolationLevel.Serializable);
+        var initial = ReadTerminalDeletionRows(con, tx).ToDictionary(r => r.Id);
+        foreach (var row in expected)
+            if (!initial.TryGetValue(row.Id, out var current) || current.DataVersion != row.DataVersion
+                || current.Status != row.Status || current.IsEnabled != row.IsEnabled
+                || current.UserChainPreviousId != row.UserChainPreviousId || current.UserChainRootId != row.UserChainRootId)
                 return false;
-            }
-        }
-
-        var expectedPreviousId = predecessorId;
-        foreach (var expected in expectedSuccessors)
+        var component = ConnectedChainIds(initial, expected.Select(r => r.Id));
+        if (!component.SetEquals(expected.Select(r => r.Id))) return false;
+        var working = new Dictionary<int, Reservation>(initial);
+        var events = observed.GroupBy(e => (e.NetworkId, e.TransportStreamId, e.ServiceId, e.EventId))
+            .Where(g => g.Count() == 1).ToDictionary(g => g.Key, g => g.Single());
+        foreach (var before in expected)
         {
-            var newStart = expected.StartTime.Add(boundaryDelta);
-            var newEnd = expected.EndTime.Add(boundaryDelta);
-            using var successor = con.CreateCommand();
-            successor.Transaction = tx;
-            successor.CommandText = """
-                UPDATE reservations
-                SET start_time = $start,
-                    end_time = $end,
-                    data_version = data_version + 1,
-                    updated_at = $now
-                WHERE id = $id
-                  AND status = 'scheduled'
-                  AND is_enabled = 1
-                  AND is_user_chain = 1
-                  AND user_chain_previous_id = $previousId
-                  AND (($rootId IS NULL AND user_chain_root_id IS NULL) OR user_chain_root_id = $rootId)
-                  AND network_id = $networkId
-                  AND transport_stream_id = $transportStreamId
-                  AND service_id = $serviceId
-                  AND data_version = $dataVersion;
-                """;
-            successor.Parameters.AddWithValue("$start", newStart.ToString("O"));
-            successor.Parameters.AddWithValue("$end", newEnd.ToString("O"));
-            successor.Parameters.AddWithValue("$now", now);
-            successor.Parameters.AddWithValue("$id", expected.Id);
-            successor.Parameters.AddWithValue("$previousId", expectedPreviousId);
-            successor.Parameters.AddWithValue("$rootId", (object?)expected.UserChainRootId ?? DBNull.Value);
-            successor.Parameters.AddWithValue("$networkId", beforePredecessor.NetworkId);
-            successor.Parameters.AddWithValue("$transportStreamId", beforePredecessor.TransportStreamId);
-            successor.Parameters.AddWithValue("$serviceId", beforePredecessor.ServiceId);
-            successor.Parameters.AddWithValue("$dataVersion", expected.DataVersion);
-            if (successor.ExecuteNonQuery() != 1)
-            {
-                tx.Rollback();
-                return false;
-            }
-
-            expectedPreviousId = expected.Id;
+            if (!before.IsEnabled || before.Source is ReservationSource.Epg or ReservationSource.Program
+                || before.Status is not (ReservationStatus.Scheduled or ReservationStatus.Starting or ReservationStatus.Recording)
+                || !events.TryGetValue((before.NetworkId, before.TransportStreamId, before.ServiceId, before.EventId), out var ev)
+                || ev.End <= ev.Start) continue;
+            var after = before.SnapshotForChainRequest();
+            after.StartTime = ev.Start; after.EndTime = ev.End;
+            var title = NormalizeReservationTitleForStorage(ev.Title, ev.ServiceName, before.Id);
+            if (!string.IsNullOrWhiteSpace(title)) after.Title = title;
+            if (!string.IsNullOrWhiteSpace(ev.ServiceName)) after.ServiceName = ev.ServiceName;
+            if (after.StartTime != before.StartTime || after.EndTime != before.EndTime
+                || after.Title != before.Title || after.ServiceName != before.ServiceName)
+            { after.DataVersion++; after.UpdatedAt = DateTime.Now; }
+            working[before.Id] = after;
         }
-
+        if (automatic && !TryRepartitionAutomaticComponent(initial, working, component, preparedChildren, out _))
+            return false;
+        PersistProjectionReservationChanges(con, tx, initial, working);
+        CancelPreRecordForProjectionChanges(con, tx, initial, working);
+        var changed = working.Values.Where(r => r.DataVersion != initial[r.Id].DataVersion).ToArray();
         tx.Commit();
-        mutationJournal.Record(ReservationMutationKind.Updated, beforePredecessor, GetById(predecessorId),
-            nameof(Reservation.StartTime), nameof(Reservation.EndTime), nameof(Reservation.DataVersion));
-        foreach (var before in beforeSuccessors.Values)
-        {
-            mutationJournal.Record(ReservationMutationKind.Updated, before, GetById(before.Id),
-                nameof(Reservation.StartTime), nameof(Reservation.EndTime), nameof(Reservation.DataVersion));
-        }
+        committed(changed.Length != 0);
+        foreach (var row in changed)
+            mutationJournal.Record(ReservationMutationKind.Updated, initial[row.Id], row.SnapshotForChainRequest(),
+                nameof(Reservation.StartTime), nameof(Reservation.EndTime), nameof(Reservation.Title),
+                nameof(Reservation.IsUserChain), nameof(Reservation.UserChainPreviousId), nameof(Reservation.UserChainRootId));
         return true;
     }
-
     /// <summary>
     /// Scheduled予約のEPG時間追従を、判定に使用したDataVersionでCompare-and-Set更新する。
     /// SCHEDULED_FOLLOW_VERSION_CAS_INVARIANT:
@@ -3528,6 +3485,14 @@ WHERE id = $id
         topologyChanged=false;
         if(component.Any(id=>!working.TryGetValue(id,out var r)||r.Status!=ReservationStatus.Scheduled
             ||r.Source==ReservationSource.Epg||HasOpenRecordingRuntime(r)))return false;
+        return TryRepartitionAutomaticComponent(initial, working, component, new HashSet<int>(), out topologyChanged);
+    }
+
+    private static bool TryRepartitionAutomaticComponent(IReadOnlyDictionary<int,Reservation> initial,
+        Dictionary<int,Reservation> working, HashSet<int> component, IReadOnlySet<int> preparedChildren,
+        out bool topologyChanged)
+    {
+        topologyChanged = false;
         var original=component.Select(id=>initial[id]).ToArray();
         if(original.Where(r=>r.UserChainPreviousId.HasValue).GroupBy(r=>r.UserChainPreviousId!.Value).Any(g=>g.Count()>1))return false;
         foreach(var row in original)
@@ -3546,8 +3511,9 @@ WHERE id = $id
         {
             if(row.UserChainPreviousId is not int prev)continue;
             if(!rows.TryGetValue(prev,out var parent))return false;
-            if(parent.EndTime!=row.StartTime||parent.NetworkId!=row.NetworkId
+            if((parent.EndTime!=row.StartTime||parent.NetworkId!=row.NetworkId
                 ||parent.TransportStreamId!=row.TransportStreamId||parent.ServiceId!=row.ServiceId)
+                && !preparedChildren.Contains(row.Id))
                 row.UserChainPreviousId=null;
         }
         var next=rows.Values.Where(r=>r.UserChainPreviousId.HasValue).ToDictionary(r=>r.UserChainPreviousId!.Value);
@@ -3569,7 +3535,9 @@ WHERE id = $id
             ||r.UserChainPreviousId!=initial[r.Id].UserChainPreviousId||r.UserChainRootId!=initial[r.Id].UserChainRootId);
         foreach(var row in rows.Values)
         {
-            if(topologyChanged){row.DataVersion=initial[row.Id].DataVersion+1;row.UpdatedAt=DateTime.Now;}
+            if(row.IsUserChain!=initial[row.Id].IsUserChain || row.UserChainPreviousId!=initial[row.Id].UserChainPreviousId
+                || row.UserChainRootId!=initial[row.Id].UserChainRootId)
+            {row.DataVersion=initial[row.Id].DataVersion+1;row.UpdatedAt=DateTime.Now;}
             working[row.Id]=row;
         }
         return true;
@@ -3588,7 +3556,7 @@ WHERE id = $id
                         title=$title,service_name=$name,start_time=$start,end_time=$end,
                         is_user_chain=$chain,user_chain_previous_id=$prev,user_chain_root_id=$root,
                         data_version=data_version+1,updated_at=$now
-                    WHERE id=$id AND status='scheduled' AND data_version=$version;
+                    WHERE id=$id AND status=$expectedStatus AND data_version=$version;
                     """;
                 update.Parameters.AddWithValue("$nid",after.NetworkId);update.Parameters.AddWithValue("$tsid",after.TransportStreamId);
                 update.Parameters.AddWithValue("$sid",after.ServiceId);update.Parameters.AddWithValue("$eid",after.EventId);
@@ -3597,7 +3565,8 @@ WHERE id = $id
                 update.Parameters.AddWithValue("$chain",after.IsUserChain?1:0);
                 update.Parameters.AddWithValue("$prev",(object?)after.UserChainPreviousId??DBNull.Value);
                 update.Parameters.AddWithValue("$root",(object?)after.UserChainRootId??DBNull.Value);
-                update.Parameters.AddWithValue("$now",after.UpdatedAt.ToString("O"));update.Parameters.AddWithValue("$id",id);update.Parameters.AddWithValue("$version",before.DataVersion);
+                update.Parameters.AddWithValue("$now",after.UpdatedAt.ToString("O"));update.Parameters.AddWithValue("$id",id);update.Parameters.AddWithValue("$expectedStatus",before.Status.ToString().ToLowerInvariant());
+                update.Parameters.AddWithValue("$version",before.DataVersion);
                 if(update.ExecuteNonQuery()!=1)throw new InvalidOperationException("Projection reservation CAS failed.");
             }
         }
@@ -5456,6 +5425,12 @@ WHERE id = $id
     public Dictionary<int, int> GetChainPredecessors(bool includeTerminal)
         => ReadChainPredecessors(includeTerminal, includeDisabled: false);
 
+    public IReadOnlySet<int> GetPreRecordCoveredChainChildIds(
+        bool featureEnabled, IReadOnlySet<int>? activeSharedCaptureRootIds)
+        => ChainReservationEligibilityContract.ProjectPreRecordCoveredChildren(
+            GetAll().Where(r => r.Source != ReservationSource.Epg).ToDictionary(r => r.Id),
+            featureEnabled, activeSharedCaptureRootIds);
+
     // Same stored graph, distinct operational projection: a disabled feature must not turn
     // dormant saved edges into physical tuner occupancy or runtime chain boundaries.
     public Dictionary<int, int> GetOperationalChainPredecessors(
@@ -5855,11 +5830,11 @@ WHERE id = $id
     public IReadOnlyList<TimeFollowApplyResult> ApplyTimeFollowingDetailed(
         IEnumerable<Reservation> targets,
         IProgramEventSource programEvents,
-        bool allowUserChainSeriesFollow = false)
+        bool allowUserChainSeriesFollow = false, bool automaticChainRepartition = false)
         => ApplyTimeFollowingDetailedCore(
             targets,
             r => programEvents.GetByEventKey(r.NetworkId, r.TransportStreamId, r.ServiceId, r.EventId)?.ToEpgEvent(),
-            allowUserChainSeriesFollow);
+            allowUserChainSeriesFollow, automaticChainRepartition);
 
     /// <summary>
     /// 録画前EPG確認で実際に観測したprobe snapshotだけを使用して時間追従する。
@@ -5869,7 +5844,7 @@ WHERE id = $id
     public IReadOnlyList<TimeFollowApplyResult> ApplyTimeFollowingDetailedFromObservedEvents(
         IEnumerable<Reservation> targets,
         IReadOnlyList<EpgEvent> observedEvents,
-        bool allowUserChainSeriesFollow = false)
+        bool allowUserChainSeriesFollow = false, bool automaticChainRepartition = false)
     {
         var byIdentity = observedEvents
             .GroupBy(e => (e.NetworkId, e.TransportStreamId, e.ServiceId, e.EventId))
@@ -5878,16 +5853,39 @@ WHERE id = $id
         return ApplyTimeFollowingDetailedCore(
             targets,
             r => byIdentity.TryGetValue((r.NetworkId, r.TransportStreamId, r.ServiceId, r.EventId), out var ev) ? ev : null,
-            allowUserChainSeriesFollow);
+            allowUserChainSeriesFollow, automaticChainRepartition);
     }
 
     private IReadOnlyList<TimeFollowApplyResult> ApplyTimeFollowingDetailedCore(
         IEnumerable<Reservation> targets,
         Func<Reservation, EpgEvent?> resolveEvent,
-        bool allowUserChainSeriesFollow)
+        bool allowUserChainSeriesFollow, bool automaticChainRepartition)
     {
+        var requested = targets.ToArray();
+        if (automaticChainRepartition && allowUserChainSeriesFollow && requested.Length > 0)
+        {
+            var all = GetAll().ToDictionary(r=>r.Id);
+            var roots = requested.Select(r=>r.UserChainRootId??r.Id).ToHashSet();
+            var expected = all.Values.Where(r=>roots.Contains(r.Id)||r.UserChainRootId is int root&&roots.Contains(root)).ToArray();
+            if (expected.Any(r=>r.IsUserChain || r.UserChainPreviousId.HasValue)
+                && requested.All(r=>r.Status==ReservationStatus.Scheduled)
+                && expected.All(r=>(r.Status is ReservationStatus.Scheduled or ReservationStatus.Completed
+                    or ReservationStatus.Cancelled or ReservationStatus.Failed) && !HasOpenRecordingRuntime(r)))
+            {
+                var observations = requested.Select(resolveEvent).OfType<EpgEvent>().ToArray();
+                var fresh = requested.All(r=>all.TryGetValue(r.Id,out var current)&&current.DataVersion==r.DataVersion);
+                var applied = fresh && ApplyObservedChainTimesAtomic(expected,observations,true,new HashSet<int>(),_=>{});
+                return requested.Select(before=>
+                {
+                    var after = applied ? GetById(before.Id) : null;
+                    var changed = after is not null && after.DataVersion!=before.DataVersion;
+                    return BuildTimeFollowResult(before,changed,applied ? (changed?"UPDATED_OBSERVED_COMPONENT":"UNCHANGED")
+                        : "REJECTED_SCHEDULED_FOLLOW_CAS",resolveEvent(before),after?.Title);
+                }).ToArray();
+            }
+        }
         var results = new List<TimeFollowApplyResult>();
-        foreach (var r in targets)
+        foreach (var r in requested)
         {
             if (r.Source == ReservationSource.Epg)
                 continue;
@@ -5904,9 +5902,8 @@ WHERE id = $id
 
             // USER_CHAIN_TIME_FOLLOW_OWNER_INVARIANT:
             // 通常の全件EPG追従からは明示チェーンを除外する。チェーン系列の更新ownerは、
-            // root親の録画前EPG確認、または同一物理Tunerで稼働中の録画セッションだけである。
-            // ownerが系列全体を明示して呼んだ場合に限り、各memberを自身のEventIdentityで追従する。
-            // 子ごとのEPG workerは起動せず、同一取得結果を再利用するためTuner負荷は増えない。
+            // 対象番組の録画前確認、または同一物理Tunerで稼働中の録画セッションだけである。
+            // 明示された対象だけを自身のEventIdentityで更新し、同時取得した他番組へ拡張しない。
             if (r.IsUserChain && !allowUserChainSeriesFollow)
             {
                 results.Add(BuildTimeFollowResult(r, false, "SKIP_USER_CHAIN_NON_OWNER", null));

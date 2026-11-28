@@ -43,8 +43,10 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\RecordingOutputPaths.cs" Link="Shared\RecordingOutputPaths.cs" />
+    <Compile Include="..\Shared\RecordingRuntimeJsonl.cs" Link="Shared\RecordingRuntimeJsonl.cs" />
     <Compile Include="..\Shared\DiskRelayPolicy.cs" Link="Shared\DiskRelayPolicy.cs" />
     <Compile Include="..\Shared\RecordingPfObservation.cs" Link="Shared\RecordingPfObservation.cs" />
+    <Compile Include="..\Shared\PreRecordWarmup.cs" Link="Shared\PreRecordWarmup.cs" />
     <Compile Include="..\Shared\EitEventGroupContract.cs" Link="Shared\EitEventGroupContract.cs" />
     <Compile Include="..\Shared\WorkerPresentationPolicy.cs" Link="Shared\WorkerPresentationPolicy.cs" />
     <Compile Include="..\Shared\WorkerFocusSnapshot.cs" Link="Shared\WorkerFocusSnapshot.cs" />

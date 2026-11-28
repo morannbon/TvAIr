@@ -17,5 +17,7 @@ public sealed record PreRecordProbeExecutionContract(
     DateTimeOffset HardDeadline,
     string RuntimeTunerName)
 {
+    public string ProgramTitle { get; init; } = string.Empty;
+    public string ServiceName { get; init; } = string.Empty;
     public string IdentityText => $"{NetworkId}/{TransportStreamId}/{ServiceId}/{(EventId?.ToString() ?? "-")}";
 }

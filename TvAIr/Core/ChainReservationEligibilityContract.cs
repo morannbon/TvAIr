@@ -69,7 +69,8 @@ public static class ChainReservationEligibilityContract
     /// A successor must independently qualify as an active executable reservation in its caller.
     /// New chain creation still uses EvaluatePair / EvaluateTopologyPair and requires an active
     /// predecessor. After persistence, predecessor-only time-follow may extend negative overlap;
-    /// positive gaps outside the normal adjacency window remain invalid.
+    /// A running component retains the boundaries committed by the observed-time
+    /// transaction until ownership transfers and that transaction repartitions it.
     /// </summary>
     public static bool IsPersistedExplicitRuntimePair(Reservation predecessor, Reservation successor)
     {
@@ -82,6 +83,13 @@ public static class ChainReservationEligibilityContract
             return false;
 
         if (ChainReservationContract.IsAdjacent(predecessor.EndTime, successor.StartTime))
+            return true;
+
+        // A running component is repartitioned by the observed-time transaction, which
+        // retains only boundaries already admitted by the worker. Reading that committed
+        // graph must not withdraw an opening sink before the ownership transfer.
+        if (predecessor.Status is ReservationStatus.Starting or ReservationStatus.Recording
+            || successor.Status is ReservationStatus.Starting or ReservationStatus.Recording)
             return true;
 
         // Persisted explicit time-follow may extend overlap into a negative gap.
@@ -196,6 +204,19 @@ public static class ChainReservationEligibilityContract
         return eligible.Where(r => !rejected.Contains(r.Id))
             .ToDictionary(r => r.Id, r => r.UserChainPreviousId!.Value);
     }
+
+    // A historical saved edge does not prove that its predecessor can perform PreRec.
+    // A disabled, conflicted or terminal predecessor starts a new executable run, whose
+    // first enabled member needs its own responsibility without rewriting saved topology.
+    public static IReadOnlySet<int> ProjectPreRecordCoveredChildren(
+        IReadOnlyDictionary<int, Reservation> allById, bool featureEnabled,
+        IReadOnlySet<int>? activeSharedCaptureRootIds = null)
+        => ProjectPersistedPredecessors(allById, operationalOnly: true,
+                featureEnabled: featureEnabled, activeSharedCaptureRootIds: activeSharedCaptureRootIds)
+            .Where(edge => allById.TryGetValue(edge.Value, out var predecessor)
+                && predecessor.IsEnabled && !predecessor.IsConflicted
+                && IsActivePredecessorStatus(predecessor.Status))
+            .Select(edge => edge.Key).ToHashSet();
 
     private static Result EvaluatePairCore(
         Reservation? predecessor,

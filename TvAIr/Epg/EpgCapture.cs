@@ -4,6 +4,7 @@ using TvAIr.Core;
 using TvAIr.Tuner;
 using TvAIr.Schedule;
 using TvAIr.Epg.Projection;
+using TvAIr.Epg.Shared;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Text.Encodings.Web;
@@ -22,8 +23,7 @@ namespace TvAIr.Epg;
 ///   4. TvAIrEpgRec終了・チューナー解放後、次局workerを直ちに投入
 ///   5. 前局TSの解析・DB保存は次局取得と並行して実行
 ///   6. 通常EPGは対象TS/SIDを今回TSから読めた結果だけでDBへUPSERT
-///      非チェーンの録画前EPG確認は目的EventIdentityの観測snapshotを呼出元へ返し、通常EPG DBへは書き込まない
-///      明示チェーンrootのDB-backed追従経路は通常EPG/PreRecとは分離して維持する
+///      録画前EPG確認は対象番組の観測snapshotを呼出元へ返し、通常EPG DBへは書き込まない
 ///
 /// 並列数は TunerPool の空きスロット数で自動決定する。
 /// </summary>
@@ -936,14 +936,12 @@ public sealed class EpgCapture
 
     // PRE_RECORD_EPG_INDEPENDENT_PROBE_CONTRACT:
     // Every PreRec probe is an independent physical-tuner job and must not share the normal EPG
-    // run/status owner. Non-chain probes return an observed snapshot without DB mutation. The protected
-    // user-chain root keeps its established DB-backed series-follow input, but still owns only this
-    // probe worker/lease and never mutates the normal EPG run/status owner.
+    // run/status owner. All probes return an observed snapshot without DB mutation.
+    // Each probe owns only its worker/lease and never mutates the normal EPG run/status owner.
     public async Task<EpgCaptureResult> RunIndependentPreRecordProbeAsync(
         CancellationToken ct,
         PreRecordProbeExecutionContract executionContract,
-        TunerLease preclaimedPreRecordLease,
-        bool preserveUserChainDbSeriesFollow = false)
+        TunerLease preclaimedPreRecordLease)
     {
         ArgumentNullException.ThrowIfNull(executionContract);
         var started = DateTime.Now;
@@ -1008,7 +1006,6 @@ public sealed class EpgCapture
         }
 
         var group = groups[0];
-        var snapshotOnly = !preserveUserChainDbSeriesFollow;
         var events = new ConcurrentBag<EpgEvent>();
         PreRecordProbeResult? probeCompletion = null;
         var workerState = RegisterActiveEpgWorkerTask(group, 1, runId);
@@ -1017,7 +1014,7 @@ public sealed class EpgCapture
         try
         {
             Log("PRE_REC_EPG_INDEPENDENT_PROBE", $"TS{group.TsId}",
-                $"result=START runId={runId} group={group.Group} tuner={SafeLogValue(executionContract.RuntimeTunerName)} hardDeadline={executionContract.HardDeadline:O} remainingSec={Math.Max(0, (int)Math.Ceiling((executionContract.HardDeadline - DateTimeOffset.Now).TotalSeconds))} expectedEventId={(executionContract.EventId?.ToString() ?? "-")} chainDbSeriesFollow={preserveUserChainDbSeriesFollow} lifecycleOwner=EpgCapture deadlineOwner=EpgCapture policy=parallel_by_physical_recording_tuner_no_normal_epg_status_owner rule=pre_record_epg_execution_lifecycle_contract");
+                $"result=START runId={runId} group={group.Group} tuner={SafeLogValue(executionContract.RuntimeTunerName)} hardDeadline={executionContract.HardDeadline:O} remainingSec={Math.Max(0, (int)Math.Ceiling((executionContract.HardDeadline - DateTimeOffset.Now).TotalSeconds))} expectedEventId={(executionContract.EventId?.ToString() ?? "-")} lifecycleOwner=EpgCapture deadlineOwner=EpgCapture policy=parallel_by_physical_recording_tuner_no_normal_epg_status_owner rule=pre_record_epg_execution_lifecycle_contract");
 
             imported = await CaptureGroupAsync(
                 group: group,
@@ -1031,7 +1028,7 @@ public sealed class EpgCapture
                 preTuneChainPosition: null,
                 preTuneAction: null,
                 preTuneKeepWorkerUntilSafetyCeiling: false,
-                preRecordProbeSnapshotOnly: snapshotOnly,
+                preRecordProbeSnapshotOnly: true,
                 preRecordEvents: events,
                 onPreRecordProbeCompleted: probe => probeCompletion = probe,
                 releaseWorkerAdmission: null,
@@ -1054,14 +1051,14 @@ public sealed class EpgCapture
         var snapshot = events.OrderBy(e => e.Start).ThenBy(e => e.EventId).ToArray();
         var terminalReason = probeCompletion?.TerminalReason ?? PreRecordProbeTerminalReason.ObservationOnly;
         var targetObserved = terminalReason == PreRecordProbeTerminalReason.TargetObserved;
-        var success = targetObserved && (preserveUserChainDbSeriesFollow ? imported > 0 : imported > 0 && snapshot.Length > 0);
+        var success = targetObserved && imported > 0 && snapshot.Length > 0;
         var runResult = success ? "OK" : "FAILED";
         Log("PRE_REC_EPG_INDEPENDENT_PROBE", $"TS{group.TsId}",
-            $"result={runResult} runId={runId} group={group.Group} tuner={SafeLogValue(executionContract.RuntimeTunerName)} terminalReason={terminalReason} targetObserved={targetObserved} observedEvents={snapshot.Length} importedEvents={(preserveUserChainDbSeriesFollow ? imported : 0)} elapsedSec={(int)(DateTime.Now - started).TotalSeconds} dbWrite={(preserveUserChainDbSeriesFollow ? "epg_store_user_chain_protected" : "none")} lifecycleOwner=EpgCapture normalEpgStatusOwner=untouched rule=pre_record_epg_execution_lifecycle_contract");
+            $"result={runResult} runId={runId} group={group.Group} tuner={SafeLogValue(executionContract.RuntimeTunerName)} terminalReason={terminalReason} targetObserved={targetObserved} observedEvents={snapshot.Length} importedEvents=0 elapsedSec={(int)(DateTime.Now - started).TotalSeconds} dbWrite=none lifecycleOwner=EpgCapture normalEpgStatusOwner=untouched rule=pre_record_epg_execution_lifecycle_contract");
         var failureDetail = success
             ? $"result={runResult};independentPreRec=true;terminalReason={terminalReason};tuner={SafeLogValue(executionContract.RuntimeTunerName)}"
             : $"failureStage=probe_lifecycle;failureReason={terminalReason};targetObserved={targetObserved};observedEvents={snapshot.Length};tuner={SafeLogValue(executionContract.RuntimeTunerName)}";
-        return new EpgCaptureResult(success, success ? 1 : 0, 1, preserveUserChainDbSeriesFollow ? imported : 0, runResult, success ? 0 : 1,
+        return new EpgCaptureResult(success, success ? 1 : 0, 1, 0, runResult, success ? 0 : 1,
             "録画前時刻確認を終了しました",
             failureDetail)
         {
@@ -2255,6 +2252,10 @@ public sealed class EpgCapture
             var captureParsed = false;
             EpgWorkerLaunchResult? activeLaunch = null;
             var activeLaunchRetired = false;
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+            PreRecordProbeResult? preRecordProbeEvidence = null;
+            PreRecordReceptionEvidence? preRecordReception = null;
+#endif
             try
             {
                 // TSファイルのディレクトリ確保
@@ -2400,6 +2401,9 @@ public sealed class EpgCapture
                         ct,
                         preferredRecordingTunerName,
                         preTuneKeepWorkerUntilSafetyCeiling);
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+                    preRecordProbeEvidence = probe;
+#endif
                     onPreRecordProbeCompleted?.Invoke(probe);
 
                     if (!workerTaskState.TrySnapshotAttempt(attemptGeneration, out var probeSnapshot))
@@ -2465,12 +2469,15 @@ public sealed class EpgCapture
                     }
 
                     // PRE_REC_BROADCAST_TIME_HANDOFF_INVARIANT:
-                    // PreRec may stop its worker immediately after the target event is proven.  That early
+                    // PreRec releases on observed timing changes before supplementary reception, or after its byte target. That early
                     // terminal path must still consume the worker's latest TDT/TOT evidence before runtime
                     // artifacts are deleted; otherwise a successful short PreRec silently loses the newest
                     // broadcast-vs-Windows correction.  Normal EPG terminal processing and recording-runtime
                     // observation already feed the same BroadcastTimeReference SSOT.
                     _ = TryApplyBroadcastTimeFromWorkerArtifacts(launch, group, "pre_record_check_early_terminal");
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+                    preRecordReception = PreRecordReceptionEvidence.Read(probe, launch.ResultPath, probe.CompletionReason);
+#endif
 
                     if (preRecordProbeSnapshotOnly)
                     {
@@ -2692,6 +2699,21 @@ public sealed class EpgCapture
 
                 if (!processStillOwnedAndAlive)
                     workerTaskState.ReleaseLeaseForAttempt(attemptGeneration);
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+                if (isPreRecordCheck && preRecordExecutionContract is not null)
+                {
+                    if (preRecordReception is null)
+                    {
+                        if (activeLaunch is not null && TryReadPreRecordObservationFromWorkerProgress(
+                            activeLaunch.ProgressPath, preRecordExecutionContract, out var finalObservation))
+                            preRecordProbeEvidence = finalObservation;
+                        preRecordReception = PreRecordReceptionEvidence.Read(preRecordProbeEvidence,
+                            activeLaunch?.ResultPath, ct.IsCancellationRequested ? "cancelled" : "execution_failed");
+                    }
+                    Log("PRE_REC_EPG_COMPLETED", SafeLogValue(preRecordExecutionContract.ServiceName),
+                        $"service={SafeLogValue(preRecordExecutionContract.ServiceName)} title={SafeLogValue(preRecordExecutionContract.ProgramTitle)} start={preRecordExecutionContract.ExpectedStartTime:O} end={preRecordExecutionContract.ExpectedEndTime:O} tuner={SafeLogValue(preRecordExecutionContract.RuntimeTunerName)} {preRecordReception.LogFields} workerStillAlive={processStillOwnedAndAlive} rule=pre_record_reception_completion_contract");
+                }
+#endif
             }
 
             if (!new EpgImportOutcome(imported, importDeferred, captureParsed).ShouldRetryCapture)
@@ -3638,17 +3660,21 @@ public sealed class EpgCapture
             {
                 lastEvents = observed.Events;
                 pollNo++;
-                if (preTuneKeepWorkerUntilSafetyCeiling && !string.IsNullOrWhiteSpace(preferredRecordingTunerName))
+                var completionReason = observed.GetCompletionReason(executionContract);
+                if (completionReason == "additional_reception_complete" && preTuneKeepWorkerUntilSafetyCeiling && !string.IsNullOrWhiteSpace(preferredRecordingTunerName))
                 {
                     Log("PRE_REC_EPG_PROBE_EVENT_FOUND", $"TS{group.TsId}",
                         $"result=FOUND worker={workerName} pid={processId} poll={pollNo} observedEvents={observed.Events.Count} dbWrite=none event={observed.EventSummary} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} action=transition_to_record_pretune_hold preferredTuner={SafeLogValue(preferredRecordingTunerName)} observationOwner=TvAIrEpgRec lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
                     await WaitForWorkerExitOrDeadlineAsync(processId, deadline, ct).ConfigureAwait(false);
-                    return observed with { TerminalReason = PreRecordProbeTerminalReason.TargetObserved };
+                    return observed with { TerminalReason = PreRecordProbeTerminalReason.TargetObserved, CompletionReason = completionReason };
                 }
 
+                if (completionReason is not null)
+                {
                 Log("PRE_REC_EPG_PROBE_EVENT_FOUND", $"TS{group.TsId}",
-                    $"result=FOUND worker={workerName} pid={processId} poll={pollNo} observedEvents={observed.Events.Count} dbWrite=none event={observed.EventSummary} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} action=host_terminal_success_stop_worker observationOwner=TvAIrEpgRec lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
-                return observed with { TerminalReason = PreRecordProbeTerminalReason.TargetObserved };
+                    $"result=FOUND worker={workerName} pid={processId} poll={pollNo} observedEvents={observed.Events.Count} dbWrite=none event={observed.EventSummary} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} postTargetBytes={observed.AdditionalReceivedBytes} warmupReady={observed.WarmupReady} completionReason={completionReason} action=host_terminal_success_stop_worker observationOwner=TvAIrEpgRec lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
+                return observed with { TerminalReason = PreRecordProbeTerminalReason.TargetObserved, CompletionReason = completionReason };
+                }
             }
 
             var identity = GetOwnedWorkerProcessIdentity(attemptSnapshot);
@@ -3667,27 +3693,28 @@ public sealed class EpgCapture
         if (TryReadPreRecordObservationFromWorkerProgress(progressPath, executionContract, out var finalObserved))
         {
             Log("PRE_REC_EPG_PROBE_EVENT_FOUND", $"TS{group.TsId}",
-                $"result=FOUND_FINAL_PROGRESS worker={workerName} pid={processId} observedEvents={finalObserved.Events.Count} dbWrite=none event={finalObserved.EventSummary} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} action=host_terminal_success_from_worker_observation observationOwner=TvAIrEpgRec lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
-            return finalObserved with { TerminalReason = PreRecordProbeTerminalReason.TargetObserved };
+                $"result=FOUND_FINAL_PROGRESS worker={workerName} pid={processId} observedEvents={finalObserved.Events.Count} dbWrite=none event={finalObserved.EventSummary} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} postTargetBytes={finalObserved.AdditionalReceivedBytes} warmupReady={finalObserved.WarmupReady} action=host_terminal_success_from_worker_observation observationOwner=TvAIrEpgRec lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
+            return finalObserved with { TerminalReason = PreRecordProbeTerminalReason.TargetObserved,
+                CompletionReason = attemptSuperseded ? "attempt_superseded" : workerExitedBeforeDecision ? "worker_exited" : "hard_deadline" };
         }
 
         if (attemptSuperseded)
         {
             Log("PRE_REC_EPG_PROBE_TERMINAL", $"TS{group.TsId}",
                 $"result=ABORTED reason=attempt_superseded worker={workerName} pid={processId} observedEvents={lastEvents.Count} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} targetNotFound=False action=fallback_without_false_target_not_found lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
-            return new PreRecordProbeResult(false, lastEvents, "-") { TerminalReason = PreRecordProbeTerminalReason.AttemptSuperseded };
+            return new PreRecordProbeResult(false, lastEvents, "-") { TerminalReason = PreRecordProbeTerminalReason.AttemptSuperseded, CompletionReason = "attempt_superseded" };
         }
 
         if (workerExitedBeforeDecision && DateTimeOffset.Now < deadline)
         {
             Log("PRE_REC_EPG_PROBE_TERMINAL", $"TS{group.TsId}",
                 $"result=EXECUTION_FAILED reason=worker_exited_before_host_decision worker={workerName} pid={processId} observedEvents={lastEvents.Count} elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} deadline={deadline:MM/dd HH:mm:ss} targetNotFound=False action=fallback_preserve_original_reservation_time lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
-            return new PreRecordProbeResult(false, lastEvents, "-") { TerminalReason = PreRecordProbeTerminalReason.WorkerExitedBeforeDecision };
+            return new PreRecordProbeResult(false, lastEvents, "-") { TerminalReason = PreRecordProbeTerminalReason.WorkerExitedBeforeDecision, CompletionReason = "worker_exited" };
         }
 
         Log("PRE_REC_EPG_PROBE_EVENT_NOT_FOUND", $"TS{group.TsId}",
             $"result=NOT_FOUND reason=hard_deadline_reached worker={workerName} pid={processId} observedEvents={lastEvents.Count} dbWrite=none elapsedSec={(int)(DateTimeOffset.Now - started).TotalSeconds} deadline={deadline:MM/dd HH:mm:ss} observationOwner=TvAIrEpgRec targetNotFoundAuthority=hard_deadline_only action=fall_back_to_original_reservation_time lifecycleOwner=EpgCapture rule=pre_record_epg_execution_lifecycle_contract");
-        return new PreRecordProbeResult(false, lastEvents, "-") { TerminalReason = PreRecordProbeTerminalReason.DeadlineReachedTargetNotObserved };
+        return new PreRecordProbeResult(false, lastEvents, "-") { TerminalReason = PreRecordProbeTerminalReason.DeadlineReachedTargetNotObserved, CompletionReason = "hard_deadline" };
     }
 
     private static bool TryReadPreRecordObservationFromWorkerProgress(
@@ -3732,7 +3759,11 @@ public sealed class EpgCapture
             var events = new[] { observedEvent };
             result = new PreRecordProbeResult(true, events, $"{nid}/{tsid}/{sid}/{eventId} {start:MM/dd HH:mm:ss}〜{end:MM/dd HH:mm:ss}")
             {
-                TerminalReason = PreRecordProbeTerminalReason.TargetObserved
+                TerminalReason = PreRecordProbeTerminalReason.TargetObserved,
+                TargetReceivedBytes = TryReadProgressField(message, "targetReceivedBytes", out var targetBytesText)
+                    && long.TryParse(targetBytesText, out var targetBytes) && targetBytes >= 0 ? targetBytes : null,
+                AdditionalReceivedBytes = TryReadProgressField(message, "postTargetBytes", out var receivedText)
+                    && long.TryParse(receivedText, out var receivedBytes) ? Math.Max(0, receivedBytes) : 0
             };
             return true;
         }
@@ -6715,6 +6746,23 @@ internal enum PreRecordProbeTerminalReason
 
 internal sealed record PreRecordProbeResult(bool TargetFound, IReadOnlyList<EpgEvent> Events, string EventSummary)
 {
+    // Timing accuracy takes precedence over supplementary reception. Release first;
+    // the Scheduler then applies the observation through its existing atomic route.
+    internal string? GetCompletionReason(PreRecordProbeExecutionContract contract)
+    {
+        if (!TargetFound) return null;
+        var changed = Events.Any(e => e.NetworkId == contract.NetworkId
+            && e.TransportStreamId == contract.TransportStreamId && e.ServiceId == contract.ServiceId
+            && (!contract.EventId.HasValue || contract.EventId == 0 || e.EventId == contract.EventId)
+            && e.Start != DateTime.MinValue && e.End > e.Start
+            && (e.Start != contract.ExpectedStartTime || e.End != contract.ExpectedEndTime));
+        if (changed) return "observed_timing_changed";
+        return WarmupReady ? "additional_reception_complete" : null;
+    }
+    public long? TargetReceivedBytes { get; init; }
+    public long AdditionalReceivedBytes { get; init; }
+    public string CompletionReason { get; init; } = "execution_failed";
+    public bool WarmupReady => AdditionalReceivedBytes >= PreRecordWarmup.RequiredAdditionalBytes;
     public PreRecordProbeTerminalReason TerminalReason { get; init; } = PreRecordProbeTerminalReason.ObservationOnly;
 }
 

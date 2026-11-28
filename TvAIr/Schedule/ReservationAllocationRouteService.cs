@@ -241,13 +241,10 @@ public sealed class ReservationAllocationRouteService
 
         // Freeze the caller's collection before StopPhase/single-flight can retain it.
         if (request.TopologyCommands is { } commands)
-            request = request with
+            request = WithCommittedTopologyEffects(request with
             {
-                TopologyCommands = Array.AsReadOnly(commands.ToArray()),
-                ReevaluateAllocations = request.ReevaluateAllocations || (!stopPreparation && commands.Any(c=>c.RequiresAllocationAfterCommit)),
-                RefreshPreRecordEpgEntries = request.RefreshPreRecordEpgEntries || (!stopPreparation && commands.Any(c=>c.RequiresAllocationAfterCommit)),
-                RefreshWakeTask = request.RefreshWakeTask || (!stopPreparation && commands.Any(c=>c.RequiresAllocationAfterCommit))
-            };
+                TopologyCommands = Array.AsReadOnly(commands.ToArray())
+            });
 
         if (request.TopologyCommands is not { Count: > 0 })
             request = request with { IncludesOrdinaryWork = true };
@@ -685,8 +682,7 @@ public sealed class ReservationAllocationRouteService
 
         // A retained command may acquire a committed mutation only on a later cycle.
         // Re-capture its allocation intent after completion in this same canonical exit.
-        if(request.StopPreparationBarrier is null && request.TopologyCommands?.Any(c=>c.RequiresAllocationAfterCommit)==true)
-            request=request with { ReevaluateAllocations=true,RefreshPreRecordEpgEntries=true,RefreshWakeTask=true };
+        request = WithCommittedTopologyEffects(request);
 
         if (request.TopologyCommands is { Count: > 0 } explicitCommands
             && explicitCommands.All(c => c.IsRejected)
@@ -1007,11 +1003,21 @@ public sealed class ReservationAllocationRouteService
     }
 
 
+    private static ReservationAllocationRouteRequest WithCommittedTopologyEffects(ReservationAllocationRouteRequest request)
+        => request.StopPreparationBarrier is null
+            && request.TopologyCommands?.Any(c => c.RequiresAllocationAfterCommit) == true
+                ? request with { ReevaluateAllocations=true, RefreshPreRecordEpgEntries=true, RefreshWakeTask=true }
+                : request;
+
     private void QueueFinalDerivedEffects(
         ReservationAllocationRouteRequest request,
         CycleResult finalCycle,
         ReservationMutationJournal? mutationJournal)
     {
+        // Command receipts become committed inside the core cycle. Re-capture the same
+        // intent before freezing the asynchronous exit; the original aggregate request
+        // may still contain the pre-commit flags and must not drop its Wake refresh.
+        request = WithCommittedTopologyEffects(request);
         if (!request.IncludesOrdinaryWork && !finalCycle.AllocationAttempted
             && finalCycle.Result.Reason == "chain_command_rejected") return;
 

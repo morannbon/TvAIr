@@ -57,7 +57,10 @@ if($spec.Name -eq 'TvAIr'){
 $($spec.Name) v$($spec.Version) ($Platform)
 
 Visual Studioによるビルドは不要です。
-READMEの「v1.3.0への移行」と動作環境を確認してから導入してください。TVTest 0.10.0以降でのチャンネルスキャンが必要です。
+新規導入はZIPを展開してTvAIr.exeを起動してください。
+v1.3.0からはTvAIrを終了して今までのフォルダへ上書きしてください。既存の設定とデータは引き継がれます。
+v1.2.x以前からはクリーンインストールが必要です。READMEの「v1.3.1へのアップデート方法」に従ってください。
+動作環境と初回設定はREADMEを確認してください。
 詳しい導入方法と利用条件はREADMEを確認してください。
 "@ | Set-Content -LiteralPath (Join-Path $out 'INSTALL.txt') -Encoding utf8
 Compress-Archive -Path "$out/*" -DestinationPath "package/$($spec.Name)_v$($spec.Version)_$Platform.zip"

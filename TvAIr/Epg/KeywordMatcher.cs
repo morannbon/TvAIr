@@ -49,6 +49,8 @@ public sealed class KeywordRuleReconcileResult
 
 public sealed class KeywordMatcher
 {
+    // Exclusion is a veto over the whole programme, independent of fields selected for inclusion.
+    private const byte ExclusionFieldMask = 0x0F;
     private const int RegexCacheLimit = 256;
     private static readonly Dictionary<string, Regex> _regexCache = new(StringComparer.Ordinal);
     private static readonly Queue<string> _regexCacheOrder = new();
@@ -454,8 +456,10 @@ public sealed class KeywordMatcher
                 {
                     eventFields = EnsureFields(ev, eventFields, candidate.FieldMask, ref initializedFieldMask);
                     evaluation = EvaluateTextMatch(
+                        ev,
                         candidate,
-                        eventFields,
+                        ref eventFields,
+                        ref initializedFieldMask,
                         candidate.FieldMask == 0x1 ? titlePositive : null);
                 }
 
@@ -1342,7 +1346,8 @@ public sealed class KeywordMatcher
         if (!entry.IncludeMatcher.IsMatch(target))
             return new MatchEvaluation(false, MatchRejectReason.Include);
 
-        if (entry.ExcludeMatcher?.IsMatch(target) == true)
+        if (entry.ExcludeMatcher is not null
+            && IsExcluded(entry, GetOrBuildTarget(ev, ExclusionFieldMask, targetCache).Fields))
             return new MatchEvaluation(false, MatchRejectReason.Exclude);
 
         return new MatchEvaluation(true, MatchRejectReason.None);
@@ -1373,51 +1378,16 @@ public sealed class KeywordMatcher
         return MatchRejectReason.None;
     }
 
+    // The inclusion mask is a positive search filter only. Exclusion evaluates all four
+    // semantic fields after a positive hit so a title exclusion cannot be bypassed by
+    // a cast-only search rule. Reuse the event-local normalized fields in the full pass.
     private static MatchEvaluation EvaluateTextMatch(
-        CompiledKeywordRule entry,
-        MatchFields fields,
-        bool? precomputedIncludeMatch = null)
-    {
-        var target = new MatchTarget(entry.FieldMask, fields);
-        if (target.IsEmpty)
-            return new MatchEvaluation(false, MatchRejectReason.EmptyTarget);
-
-        var includeMatched = precomputedIncludeMatch ?? entry.IncludeMatcher.IsMatch(target);
-        if (!includeMatched)
-            return new MatchEvaluation(false, MatchRejectReason.Include);
-
-        if (entry.ExcludeMatcher?.IsMatch(target) == true)
-            return new MatchEvaluation(false, MatchRejectReason.Exclude);
-
-        return new MatchEvaluation(true, MatchRejectReason.None);
-    }
-
-    private static MatchEvaluation EvaluateMatch(
         ProjectedProgramEvent ev,
         CompiledKeywordRule entry,
-        MatchFields fields,
+        ref MatchFields fields,
+        ref byte initializedFieldMask,
         bool? precomputedIncludeMatch = null)
     {
-        var rule = entry.Rule;
-
-        if (!rule.UseAllChannels)
-        {
-            var serviceKey = new ServiceIdentityContract.Key(ev.NetworkId, ev.TransportStreamId, ev.ServiceId);
-            if (entry.ServiceKeys.Count == 0 || !entry.ServiceKeys.Contains(serviceKey))
-            {
-                return new MatchEvaluation(false, MatchRejectReason.Service);
-            }
-        }
-
-        if (entry.Genres.Count > 0 && !MatchGenre(ev.GenreCodes, entry.Genres))
-            return new MatchEvaluation(false, MatchRejectReason.Genre);
-
-        if (entry.Days.Count > 0 && !entry.Days.Contains((int)ev.Start.DayOfWeek))
-            return new MatchEvaluation(false, MatchRejectReason.Day);
-
-        if (rule.UseTimeRange && !MatchTimeRange(ev.Start, rule.StartTime, rule.EndTime))
-            return new MatchEvaluation(false, MatchRejectReason.Time);
-
         var target = new MatchTarget(entry.FieldMask, fields);
         if (target.IsEmpty)
             return new MatchEvaluation(false, MatchRejectReason.EmptyTarget);
@@ -1426,11 +1396,18 @@ public sealed class KeywordMatcher
         if (!includeMatched)
             return new MatchEvaluation(false, MatchRejectReason.Include);
 
-        if (entry.ExcludeMatcher?.IsMatch(target) == true)
-            return new MatchEvaluation(false, MatchRejectReason.Exclude);
+        if (entry.ExcludeMatcher is not null)
+        {
+            fields = EnsureFields(ev, fields, ExclusionFieldMask, ref initializedFieldMask);
+            if (IsExcluded(entry, fields))
+                return new MatchEvaluation(false, MatchRejectReason.Exclude);
+        }
 
         return new MatchEvaluation(true, MatchRejectReason.None);
     }
+
+    private static bool IsExcluded(CompiledKeywordRule entry, MatchFields fields)
+        => entry.ExcludeMatcher?.IsMatch(new MatchTarget(ExclusionFieldMask, fields)) == true;
 
     private static bool MatchGenre(string genreCodes, HashSet<char> targetGenres)
     {
@@ -1479,22 +1456,6 @@ public sealed class KeywordMatcher
 
         var built = BuildTarget(ev, fieldMask);
         targetCache[key] = built;
-        return built;
-    }
-
-    private static MatchTarget GetOrBuildTarget(ProjectedProgramEvent ev, byte fieldMask, MatchTarget[] targetCache, ref ushort initializedTargetMask)
-    {
-        // FieldMask is 0..15. The cache lifetime is one event, so occurrence identity is implicit.
-        // Each selected field stays independent all the way through expression/regex evaluation;
-        // no newline concatenation is allowed to manufacture a match across field boundaries.
-        var slot = fieldMask & 0x0F;
-        var slotBit = (ushort)(1 << slot);
-        if ((initializedTargetMask & slotBit) != 0)
-            return targetCache[slot];
-
-        var built = BuildTarget(ev, fieldMask);
-        targetCache[slot] = built;
-        initializedTargetMask |= slotBit;
         return built;
     }
 

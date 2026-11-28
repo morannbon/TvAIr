@@ -7,9 +7,9 @@ public static class SettingsDefaults
 {
     public const int Port = 55884;
     public const string SystemTheme = "current";
-    // THEME_GENRE_PALETTE_SCHEMA_VERSION
-    // v2 is the first fully canonical light/dark palette contract. Older/unversioned persisted palettes are reset once to this canonical mapping.
-    public const int GenrePaletteSchemaVersion = 2;
+    // A versioned migration replaces only previous built-in dark defaults on load.
+    // User-selected theme palettes remain independent.
+    public const int GenrePaletteSchemaVersion = 3;
 
     public const bool EpgEnabled = true;
     public const int EpgHour = 3;
@@ -60,44 +60,37 @@ public static class SettingsDefaults
     public const bool UserLogDetailEndOrFailureReason = true;
 
     // THEME_GENRE_PALETTE_SINGLE_SOURCE
-    // Genre identity -> hue family is shared by light/dark. Persistence/API/UI/default reset/preset editor project from this contract.
-    // Do not add page-local palette literals.
-    private sealed record GenreThemeColor(string Key, string Light, string Dark);
-    private sealed record GenreThemePreset(string Light, string Dark);
+    // One ordered light/dark swatch catalog owns both preset positions and genre defaults.
+    // The first ten entries carry the genre identity; all sixteen remain available to the editor.
+    private sealed record GenreThemePreset(string? GenreKey, string Light, string Dark);
 
-    private static readonly GenreThemeColor[] GenreThemeColors =
-    [
-        new("g-news",    "#cce8c8", "#365f40"), // green
-        new("g-sports",  "#c6ddf4", "#355d7a"), // blue
-        new("g-info",    "#c8e8dc", "#347066"), // teal
-        new("g-drama",   "#f3c8c2", "#7a4540"), // coral/red
-        new("g-music",   "#c7e7ef", "#356b78"), // cyan
-        new("g-variety", "#f1e4b5", "#756128"), // yellow/ochre
-        new("g-movie",   "#d9cdef", "#654b7e"), // violet
-        new("g-anime",   "#cbd2f0", "#49578c"), // indigo
-        new("g-docu",    "#e5cfb7", "#6b5540"), // sand/brown
-        new("g-other",   "#d9dde2", "#535960"), // neutral gray
-    ];
-
-    // Preset editor uses paired swatches so the same hue family means the same thing in both themes.
-    // Broad families appear at most twice; the editor remains calm but genres stay visually separable.
     private static readonly GenreThemePreset[] GenreThemePresets =
     [
-        new("#cce8c8", "#365f40"), new("#c6ddf4", "#355d7a"),
-        new("#c8e8dc", "#347066"), new("#f3c8c2", "#7a4540"),
-        new("#c7e7ef", "#356b78"), new("#f1e4b5", "#756128"),
-        new("#d9cdef", "#654b7e"), new("#cbd2f0", "#49578c"),
-        new("#e5cfb7", "#6b5540"), new("#d9dde2", "#535960"),
-        new("#efcfdf", "#74495f"), new("#d7e6b9", "#596a32"),
-        new("#f2d0b4", "#7b5536"), new("#c8d9e8", "#415e74"),
-        new("#e1c9e4", "#6c4d70"), new("#d5d0c8", "#5e5850"),
+        new("g-news",    "#cce8c8", "#426b54"), // green
+        new("g-sports",  "#c6ddf4", "#426983"), // blue
+        new("g-info",    "#c8e8dc", "#43756d"), // teal
+        new("g-drama",   "#f3c8c2", "#805552"), // coral/red
+        new("g-music",   "#c7e7ef", "#477380"), // cyan
+        new("g-variety", "#f1e4b5", "#796b40"), // yellow/ochre
+        new("g-movie",   "#d9cdef", "#6e5985"), // violet
+        new("g-anime",   "#cbd2f0", "#56658f"), // indigo
+        new("g-docu",    "#e5cfb7", "#7b6653"), // sand/brown
+        new("g-other",   "#d9dde2", "#59636b"), // neutral gray
+        new(null, "#efcfdf", "#7d5869"), // rose
+        new(null, "#d7e6b9", "#647246"), // olive
+        new(null, "#f2d0b4", "#866449"), // warm brown
+        new(null, "#c8d9e8", "#517088"), // slate blue
+        new(null, "#e1c9e4", "#735f7d"), // mauve
+        new(null, "#d5d0c8", "#68645d"), // warm gray
     ];
 
-    public static Dictionary<string, string> CreateLightGenreColors()
-        => GenreThemeColors.ToDictionary(x => x.Key, x => x.Light, StringComparer.OrdinalIgnoreCase);
+    private static Dictionary<string, string> CreateGenreColors(bool dark)
+        => GenreThemePresets
+            .Where(x => x.GenreKey is not null)
+            .ToDictionary(x => x.GenreKey!, x => dark ? x.Dark : x.Light, StringComparer.OrdinalIgnoreCase);
 
-    public static Dictionary<string, string> CreateDarkGenreColors()
-        => GenreThemeColors.ToDictionary(x => x.Key, x => x.Dark, StringComparer.OrdinalIgnoreCase);
+    public static Dictionary<string, string> CreateLightGenreColors() => CreateGenreColors(dark: false);
+    public static Dictionary<string, string> CreateDarkGenreColors() => CreateGenreColors(dark: true);
 
     public static Dictionary<string, Dictionary<string, string>> CreateDefaultThemeGenrePalettes() => new(StringComparer.OrdinalIgnoreCase)
     {

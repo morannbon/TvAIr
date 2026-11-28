@@ -21,6 +21,7 @@ internal sealed class RelayRecordingOutput : IAsyncDisposable
     private string path;
     private string resultPath = "";
     private string runtimePath = "";
+    private bool ownsRuntimeTimeline;
     private readonly string originalName;
     private TransportQualityState quality = new();
     private readonly Func<PhysicalOutputQuality>? readQuality;
@@ -60,6 +61,7 @@ internal sealed class RelayRecordingOutput : IAsyncDisposable
         if (initial is not null)
         {
             path = initial.Path; resultPath = initial.Proof; runtimePath = initial.Proof + ".jsonl";
+            ownsRuntimeTimeline = true;
             stream = initial.Stream;
             pendingMessages.Add($"result=INITIAL_SELECTED path={path} receiverRestart=False");
         }
@@ -153,6 +155,7 @@ internal sealed class RelayRecordingOutput : IAsyncDisposable
             {
                 await ClosePhysicalAsync("disk_relay").ConfigureAwait(false);
                 path = next.Path; resultPath = next.Proof; runtimePath = next.Proof + ".jsonl";
+                ownsRuntimeTimeline = true;
                 stream = next.Stream;
                 adopted = true;
                 quality = new(); targetScrambled = 0;
@@ -215,7 +218,17 @@ internal sealed class RelayRecordingOutput : IAsyncDisposable
             qualityVerdict = success ? "LIVE_CLEAR_TARGET_SERVICE_TS_OK" : "DISK_RELAY_OUTPUT_WARN",
             message = "disk_relay_file_result"
         };
-        AtomicWrite(runtimePath, JsonSerializer.Serialize(new { final = true, result }));
+        // Original/chain timelines belong to their capture writer. Only new relay parts
+        // have a timeline owned here; never replace the capture writer's accumulated JSONL.
+        if (ownsRuntimeTimeline)
+            RecordingRuntimeJsonl.Append(runtimePath, new
+            {
+                at = endedAt, final = true, completeness = "complete",
+                bytesWritten = length, packetsWritten = length / 188,
+                outputContinuityDrops = delta.Drops, outputContinuityErrors = delta.Errors,
+                outputSyncErrors = delta.Sync, outputScrambledPackets = delta.Scrambled,
+                outputTargetMediaScrambledPackets = delta.TargetScrambled
+            });
         AtomicWrite(resultPath, JsonSerializer.Serialize(new
         { success, exitCode = 0, recorderPid = Environment.ProcessId, message = reason, result }));
     }

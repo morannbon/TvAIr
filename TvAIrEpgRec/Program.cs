@@ -2563,19 +2563,13 @@ internal static class BonDriverNativeProbe
                 DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
                 Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
             };
-            private static readonly JsonSerializerOptions RuntimeOptions = new(JsonSerializerDefaults.Web)
-            {
-                WriteIndented = false,
-                DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-                Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-            };
-
             public ChainRecordingSegment Segment { get; private set; }
             public RelayRecordingOutput Stream { get; }
             public TransportQualityState Quality { get; } = new();
             public long TargetMediaScrambledPackets { get; private set; }
             public long BytesWritten { get; private set; }
             public long ChunksWritten { get; private set; }
+            public long RuntimeStatsEmitted { get; private set; }
             public DateTime StartedAt { get; } = DateTime.Now;
             public DateTime? EndedAt { get; private set; }
             public bool Closed { get; private set; }
@@ -2766,7 +2760,8 @@ internal static class BonDriverNativeProbe
                         sharedCapture = true,
                         workerPid = Environment.ProcessId
                     };
-                    File.AppendAllText(path, JsonSerializer.Serialize(payload, RuntimeOptions).ReplaceLineEndings(string.Empty) + Environment.NewLine, Encoding.UTF8);
+                    TvAIr.Storage.RecordingRuntimeJsonl.Append(path, payload);
+                    RuntimeStatsEmitted++;
                 }
                 catch { }
             }
@@ -2801,7 +2796,7 @@ internal static class BonDriverNativeProbe
                             packetsWritten = BytesWritten / 188,
                             qualityVerdict = success ? "LIVE_CLEAR_TARGET_SERVICE_TS_OK" : "CHAIN_SEGMENT_OUTPUT_WARN",
                             runtimeStatsPath = Segment.RuntimeStatsPath ?? string.Empty,
-                            runtimeStatsEmitted = ChunksWritten,
+                            runtimeStatsEmitted = RuntimeStatsEmitted,
                             rawPackets = Quality.Packets,
                             rawSyncErrors = Quality.SyncErrors,
                             rawTransportErrors = Quality.TransportErrorPackets,
@@ -2944,6 +2939,7 @@ internal static class BonDriverNativeProbe
 
         private DateTime? primaryCloseAt;
         private ChainRecordingSegment? primarySegment;
+
         private bool primaryClosed;
 
         private RecordOutputContext(RecordingJob recording, string? chainControlPath)
@@ -3083,39 +3079,6 @@ internal static class BonDriverNativeProbe
             if (primarySegment is null || string.IsNullOrWhiteSpace(primarySegment.ResultPath)) return;
             try
             {
-                if (!string.IsNullOrWhiteSpace(primarySegment.RuntimeStatsPath))
-                {
-                    var runtimePath = Path.GetFullPath(primarySegment.RuntimeStatsPath);
-                    var runtimeDir = Path.GetDirectoryName(runtimePath);
-                    if (!string.IsNullOrWhiteSpace(runtimeDir)) Directory.CreateDirectory(runtimeDir);
-                    var runtimePayload = new
-                    {
-                        at = DateTimeOffset.Now,
-                        verdict = "CHAIN_SEGMENT_FINAL",
-                        final = true,
-                        completeness = "complete",
-                        reservationId = recording.ReservationId,
-                        bytesWritten = summary.RecordBytesWritten,
-                        packetsWritten = summary.RecordBytesWritten / 188,
-                        rawPackets = summary.PacketsRead,
-                        rawContinuityDrops = summary.RawContinuityDrops,
-                        rawContinuityErrors = summary.RawContinuityErrors,
-                        rawSyncErrors = summary.SyncErrors,
-                        rawScrambledPackets = summary.ScrambledLikePackets,
-                        outputPackets = summary.OutputPacketsAnalyzed,
-                        outputContinuityDrops = summary.OutputContinuityDrops,
-                        outputContinuityErrors = summary.OutputContinuityErrors,
-                        outputSyncErrors = summary.OutputSyncErrors,
-                        outputScrambledPackets = summary.OutputScrambledLikePackets,
-                        outputTargetMediaScrambledPackets = summary.OutputTargetMediaScrambledPackets,
-                        chunksWritten = summary.RecordChunksWritten,
-                        sharedCapture = true,
-                        workerPid = Environment.ProcessId
-                    };
-                    var runtimeJson = JsonSerializer.Serialize(runtimePayload, new JsonSerializerOptions(JsonSerializerDefaults.Web) { WriteIndented = false });
-                    await File.AppendAllTextAsync(runtimePath, runtimeJson.ReplaceLineEndings(string.Empty) + Environment.NewLine, Encoding.UTF8).ConfigureAwait(false);
-                }
-
                 var resultPath = Path.GetFullPath(primarySegment.ResultPath);
                 var resultDir = Path.GetDirectoryName(resultPath);
                 if (!string.IsNullOrWhiteSpace(resultDir)) Directory.CreateDirectory(resultDir);
@@ -3135,8 +3098,8 @@ internal static class BonDriverNativeProbe
                         bytesWritten = summary.RecordBytesWritten,
                         packetsWritten = summary.RecordBytesWritten / 188,
                         qualityVerdict = success ? "LIVE_CLEAR_TARGET_SERVICE_TS_OK" : "CHAIN_SEGMENT_OUTPUT_WARN",
-                        runtimeStatsPath = primarySegment.RuntimeStatsPath ?? string.Empty,
-                        runtimeStatsEmitted = summary.RecordChunksWritten,
+                        runtimeStatsPath = summary.RuntimeStatsPath,
+                        runtimeStatsEmitted = summary.RuntimeStatsEmitted,
                         rawContinuityDrops = summary.RawContinuityDrops,
                         rawContinuityErrors = summary.RawContinuityErrors,
                         rawSyncErrors = summary.SyncErrors,
@@ -4072,7 +4035,9 @@ internal static class BonDriverNativeProbe
         }
     }
 
-    public static async Task TsReadAsync(string bonDriverPath, TsReadProbeSummary summary, Func<string, string, Task> progress)
+    public static Task TsReadAsync(string bonDriverPath, TsReadProbeSummary summary, Func<string, string, Task> progress)
+        => BonDriverExecutionThread.RunAsync(() => TsReadCoreAsync(bonDriverPath, summary, progress));
+    private static async Task TsReadCoreAsync(string bonDriverPath, TsReadProbeSummary summary, Func<string, string, Task> progress)
     {
         IntPtr module = IntPtr.Zero;
         IntPtr driver = IntPtr.Zero;
@@ -4094,13 +4059,13 @@ internal static class BonDriverNativeProbe
                         summary,
                         progress,
                         "startup",
-                        "serialize_open_against_peer_teardown").ConfigureAwait(false);
+                        "serialize_open_against_peer_teardown").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
                     epgNativeBoundaryEnabled = false;
                     summary.Error = $"EPG native boundary startup acquire failed: {ex.Message}";
-                    await progress("epg_native_boundary_failed", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=fail_before_bondriver_start rule=physical_epg_native_boundary_contract").ConfigureAwait(false);
+                    await progress("epg_native_boundary_failed", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=fail_before_bondriver_start rule=physical_epg_native_boundary_contract").ConfigureAwait(true);
                     return;
                 }
             }
@@ -4112,13 +4077,13 @@ internal static class BonDriverNativeProbe
                         summary,
                         progress,
                         "startup",
-                        "prearmed_record_worker_wait_for_cross_wave_epg_native_handoff").ConfigureAwait(false);
+                        "prearmed_record_worker_wait_for_cross_wave_epg_native_handoff").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
                     recordingNativeTransitionEnabled = false;
                     summary.Error = $"Recording native transition boundary startup acquire failed: {ex.Message}";
-                    await progress("record_native_transition_boundary_failed", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=fail_before_bondriver_start scope=all_waves rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(false);
+                    await progress("record_native_transition_boundary_failed", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=fail_before_bondriver_start scope=all_waves rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(true);
                     return;
                 }
             }
@@ -4127,7 +4092,7 @@ internal static class BonDriverNativeProbe
                 module = LoadLibraryW(bonDriverPath);
                 summary.LastWin32Error = Marshal.GetLastWin32Error();
                 summary.LoadLibraryOk = module != IntPtr.Zero;
-                await progress("tsvariant_load_library", $"result={(summary.LoadLibraryOk ? "OK" : "NG")} path={bonDriverPath} lastError={summary.LastWin32Error}").ConfigureAwait(false);
+                await progress("tsvariant_load_library", $"result={(summary.LoadLibraryOk ? "OK" : "NG")} path={bonDriverPath} lastError={summary.LastWin32Error}").ConfigureAwait(true);
                 if (module == IntPtr.Zero)
                 {
                     summary.Error = "LoadLibrary failed.";
@@ -4139,15 +4104,15 @@ internal static class BonDriverNativeProbe
                 if (createPtr == IntPtr.Zero)
                 {
                     summary.Error = "CreateBonDriver export not found.";
-                    await progress("tsvariant_create_export", $"result=NG lastError={summary.LastWin32Error}").ConfigureAwait(false);
+                    await progress("tsvariant_create_export", $"result=NG lastError={summary.LastWin32Error}").ConfigureAwait(true);
                     return;
                 }
-                await progress("tsvariant_create_export", "result=OK export=CreateBonDriver").ConfigureAwait(false);
+                await progress("tsvariant_create_export", "result=OK export=CreateBonDriver").ConfigureAwait(true);
 
                 var create = Marshal.GetDelegateForFunctionPointer<CreateBonDriverDelegate>(createPtr);
                 driver = create();
                 summary.CreateBonDriverOk = driver != IntPtr.Zero;
-                await progress("tsvariant_create", $"result={(summary.CreateBonDriverOk ? "OK" : "NG")} ptr=0x{driver.ToInt64():X}").ConfigureAwait(false);
+                await progress("tsvariant_create", $"result={(summary.CreateBonDriverOk ? "OK" : "NG")} ptr=0x{driver.ToInt64():X}").ConfigureAwait(true);
                 if (driver == IntPtr.Zero)
                 {
                     summary.Error = "CreateBonDriver returned null.";
@@ -4175,7 +4140,7 @@ internal static class BonDriverNativeProbe
                 var openResult = open(driver);
                 summary.OpenTunerOk = openResult != 0;
                 tunerOpened = summary.OpenTunerOk;
-                await progress("tsvariant_open_tuner", $"result={(summary.OpenTunerOk ? "OK" : "NG")} raw={openResult}").ConfigureAwait(false);
+                await progress("tsvariant_open_tuner", $"result={(summary.OpenTunerOk ? "OK" : "NG")} raw={openResult} managedThreadId={Environment.CurrentManagedThreadId}").ConfigureAwait(true);
                 if (!summary.OpenTunerOk)
                 {
                     summary.Error = "OpenTuner failed.";
@@ -4189,11 +4154,11 @@ internal static class BonDriverNativeProbe
                     var set2Result = set2(driver, (uint)Math.Max(0, summary.ChannelSpace), (uint)Math.Max(0, summary.ChannelIndex));
                     summary.SetChannel2Called = true;
                     summary.SetChannel2Ok = set2Result != 0;
-                    await progress("tsvariant_set_channel2", $"result={(summary.SetChannel2Ok ? "OK" : "NG")} chspace={summary.ChannelSpace} chi={summary.ChannelIndex} raw={set2Result}").ConfigureAwait(false);
+                    await progress("tsvariant_set_channel2", $"result={(summary.SetChannel2Ok ? "OK" : "NG")} chspace={summary.ChannelSpace} chi={summary.ChannelIndex} raw={set2Result}").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("tsvariant_set_channel2", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+                    await progress("tsvariant_set_channel2", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
                 }
 
                 if (!summary.SetChannel2Ok)
@@ -4207,11 +4172,11 @@ internal static class BonDriverNativeProbe
                             var set1Result = set1(driver, (byte)summary.ChannelIndex);
                             summary.SetChannel1Called = true;
                             summary.SetChannel1Ok = set1Result != 0;
-                            await progress("tsvariant_set_channel1", $"result={(summary.SetChannel1Ok ? "OK" : "NG")} chi={summary.ChannelIndex} raw={set1Result}").ConfigureAwait(false);
+                            await progress("tsvariant_set_channel1", $"result={(summary.SetChannel1Ok ? "OK" : "NG")} chi={summary.ChannelIndex} raw={set1Result}").ConfigureAwait(true);
                         }
                         catch (Exception ex)
                         {
-                            await progress("tsvariant_set_channel1", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+                            await progress("tsvariant_set_channel1", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
                         }
                     }
                 }
@@ -4220,7 +4185,7 @@ internal static class BonDriverNativeProbe
                 if (!summary.SetChannelOk)
                 {
                     summary.Error = "SetChannel failed.";
-                    await progress("tsvariant_summary", "result=NG reason=setchannel_failed").ConfigureAwait(false);
+                    await progress("tsvariant_summary", "result=NG reason=setchannel_failed").ConfigureAwait(true);
                 }
                 else
                 {
@@ -4228,18 +4193,18 @@ internal static class BonDriverNativeProbe
                     var getReady = Marshal.GetDelegateForFunctionPointer<GetReadyCountDelegate>(readyPtr);
                     summary.TsReadStarted = true;
                     var deadline = DateTimeOffset.Now.AddSeconds(Math.Clamp(summary.ReadSeconds, 1, 15));
-                    await progress("tsvariant_begin", $"variant={summary.Variant} seconds={summary.ReadSeconds} service={summary.ServiceName} chspace={summary.ChannelSpace} chi={summary.ChannelIndex}").ConfigureAwait(false);
+                    await progress("tsvariant_begin", $"variant={summary.Variant} seconds={summary.ReadSeconds} service={summary.ServiceName} chspace={summary.ChannelSpace} chi={summary.ChannelIndex}").ConfigureAwait(true);
                     if (epgNativeBoundaryLease is not null)
                     {
                         epgNativeBoundaryLease.Dispose();
                         epgNativeBoundaryLease = null;
-                        await progress("epg_native_boundary_exit", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=allow_peer_start_or_teardown_after_ready scope=all_waves owner=process_file_handle rule=physical_epg_native_boundary_contract").ConfigureAwait(false);
+                        await progress("epg_native_boundary_exit", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=allow_peer_start_or_teardown_after_ready scope=all_waves owner=process_file_handle rule=physical_epg_native_boundary_contract").ConfigureAwait(true);
                     }
                     if (recordingNativeTransitionLease is not null)
                     {
                         recordingNativeTransitionLease.Dispose();
                         recordingNativeTransitionLease = null;
-                        await progress("record_native_transition_boundary_exit", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=record_native_startup_established_allow_epg_transition scope=all_waves owner=shared_process_file_handle fixedDelayMs=0 rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(false);
+                        await progress("record_native_transition_boundary_exit", $"phase=startup group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=record_native_startup_established_allow_epg_transition scope=all_waves owner=shared_process_file_handle fixedDelayMs=0 rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(true);
                     }
 
                     async Task<bool> TryRecoverRecordStartupZeroOutputAsync(string reason)
@@ -4280,12 +4245,12 @@ internal static class BonDriverNativeProbe
                             summary.RecordStartupRecoveryResult = set2Raw != 0 || set1Raw != 0
                                 ? "setchannel_retry_sent_waiting_for_target_service"
                                 : "setchannel_retry_returned_ng";
-                            await progress("record_startup_zero_write_recovery", $"attempt={summary.RecordStartupRecoveryCount} reason={reason} elapsedSec={(int)elapsedSec} bytesRead={summary.BytesRead} chunksRead={summary.ChunksRead} bytesWritten={summary.RecordBytesWritten} scopeReady={summary.RecordServiceScopeReady} targetPmt=0x{Math.Max(0, summary.RecordTargetPmtPid):X} set2Raw={set2Raw} set1Raw={set1Raw} action={summary.RecordStartupRecoveryAction} result={summary.RecordStartupRecoveryResult} rule=release_contract").ConfigureAwait(false);
+                            await progress("record_startup_zero_write_recovery", $"attempt={summary.RecordStartupRecoveryCount} reason={reason} elapsedSec={(int)elapsedSec} bytesRead={summary.BytesRead} chunksRead={summary.ChunksRead} bytesWritten={summary.RecordBytesWritten} scopeReady={summary.RecordServiceScopeReady} targetPmt=0x{Math.Max(0, summary.RecordTargetPmtPid):X} set2Raw={set2Raw} set1Raw={set1Raw} action={summary.RecordStartupRecoveryAction} result={summary.RecordStartupRecoveryResult} rule=release_contract").ConfigureAwait(true);
                         }
                         catch (Exception ex)
                         {
                             summary.RecordStartupRecoveryResult = "setchannel_retry_exception_" + ex.GetType().Name;
-                            await progress("record_startup_zero_write_recovery", $"attempt={summary.RecordStartupRecoveryCount} reason={reason} elapsedSec={(int)elapsedSec} exception={ex.GetType().Name} message={ex.Message} rule=release_contract").ConfigureAwait(false);
+                            await progress("record_startup_zero_write_recovery", $"attempt={summary.RecordStartupRecoveryCount} reason={reason} elapsedSec={(int)elapsedSec} exception={ex.GetType().Name} message={ex.Message} rule=release_contract").ConfigureAwait(true);
                         }
 
                         // release_contract invariant:
@@ -4304,14 +4269,14 @@ internal static class BonDriverNativeProbe
                             if (ready > 0 || waitResult > 0) summary.NonZeroReadyCountSamples++;
                             if (summary.ReadyCountSamples == 1 || summary.ReadyCountSamples % 10 == 0 || ready > 0 || waitResult > 0)
                             {
-                                await progress("tsvariant_ready_sample", $"sample={summary.ReadyCountSamples} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                                await progress("tsvariant_ready_sample", $"sample={summary.ReadyCountSamples} wait={waitResult} ready={ready}").ConfigureAwait(true);
                             }
-                            await Task.Delay(10).ConfigureAwait(false);
+                            await Task.Delay(10).ConfigureAwait(true);
                         }
 
                         summary.TsReadOk = true;
                         summary.Error = null;
-                        await progress("tsvariant_summary", $"result=OK variant=ready-only getTsCalled=False bytes=0 packets=0 readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples}").ConfigureAwait(false);
+                        await progress("tsvariant_summary", $"result=OK variant=ready-only getTsCalled=False bytes=0 packets=0 readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples}").ConfigureAwait(true);
                     }
                     else if (ResolveTsVariantCapabilities(summary.Variant).SupportedContinuous)
                     {
@@ -4344,17 +4309,17 @@ internal static class BonDriverNativeProbe
                             if (ready >= summary.ReadyThreshold)
                             {
                                 summary.ReadyThresholdReached = true;
-                                await progress("tsvariant_ready_threshold_reached", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                                await progress("tsvariant_ready_threshold_reached", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(true);
                                 break;
                             }
                             if (sample == 1 || sample % 10 == 0 || ready > 0 || waitResult > 0)
                             {
-                                await progress("tsvariant_ready_threshold_wait", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                                await progress("tsvariant_ready_threshold_wait", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(true);
                             }
-                            await Task.Delay(10).ConfigureAwait(false);
+                            await Task.Delay(10).ConfigureAwait(true);
                         }
 
-                        await progress("tsvariant_getts_ready_gate", $"variant={summary.Variant} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} samples={summary.ReadyCountSamples} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                        await progress("tsvariant_getts_ready_gate", $"variant={summary.Variant} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} samples={summary.ReadyCountSamples} wait={waitResult} ready={ready}").ConfigureAwait(true);
 
                         // release_contract: EPG normalize is a DB-preparation runtime, so it must wait long enough for the target
                         // service event instead of failing only because another service on the same TS arrived first.
@@ -4387,9 +4352,9 @@ internal static class BonDriverNativeProbe
                             ? long.MaxValue
                             : isTargetServiceEit ? Math.Max(200, readSecondsLimit * 120) : 200;
                         var callIndex = 0;
-                        var epgCheckTargetObservationLogged = false;
+                        var preRecordWarmup = new PreRecordWarmup();
                         if (isRecordModeForLimit) summary.RecordReadStartedAt = DateTimeOffset.Now;
-                        await using var recordStream = await OpenRecordOutputAsync(summary, progress).ConfigureAwait(false);
+                        await using var recordStream = await OpenRecordOutputAsync(summary, progress).ConfigureAwait(true);
                         if (isPointer)
                         {
                             var getTs = Marshal.GetDelegateForFunctionPointer<GetTsStreamPtrDelegate>(getTsPtr6);
@@ -4426,11 +4391,11 @@ internal static class BonDriverNativeProbe
                                 if (ready > 0 || waitResult > 0) summary.NonZeroReadyCountSamples++;
                                 if (ready == 0 && waitResult == 0)
                                 {
-                                    if (await TryRecoverRecordStartupZeroOutputAsync("no_ready_no_wait").ConfigureAwait(false))
+                                    if (await TryRecoverRecordStartupZeroOutputAsync("no_ready_no_wait").ConfigureAwait(true))
                                     {
                                         pendingRemain = 0;
                                     }
-                                    await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(false);
+                                    await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(true);
                                     continue;
                                 }
 
@@ -4440,7 +4405,7 @@ internal static class BonDriverNativeProbe
                                 var traceThisCall = ShouldTraceTsReadCall(isRecordModeForLimit, callIndex, false, 0);
                                 if (traceThisCall)
                                 {
-                                    await progress("tsvariant_getts_before", $"variant={summary.Variant} call={callIndex} wait={waitResult} ready={ready} method=pointer_overload_vtable6 continuous=True readyThreshold={summary.ReadyThreshold}").ConfigureAwait(false);
+                                    await progress("tsvariant_getts_before", $"variant={summary.Variant} call={callIndex} wait={waitResult} ready={ready} method=pointer_overload_vtable6 continuous=True readyThreshold={summary.ReadyThreshold}").ConfigureAwait(true);
                                 }
                                 var ok = getTs(driver, out data, out size, out remain);
                                 summary.GetTsCalls++;
@@ -4449,7 +4414,7 @@ internal static class BonDriverNativeProbe
                                 traceThisCall = traceThisCall || ShouldTraceTsReadCall(isRecordModeForLimit, callIndex, ok != 0, size);
                                 if (traceThisCall)
                                 {
-                                    await progress("tsvariant_getts_after", $"variant={summary.Variant} call={callIndex} ok={ok} data=0x{data.ToInt64():X} size={size} remain={remain}").ConfigureAwait(false);
+                                    await progress("tsvariant_getts_after", $"variant={summary.Variant} call={callIndex} ok={ok} data=0x{data.ToInt64():X} size={size} remain={remain}").ConfigureAwait(true);
                                 }
 
                                 if (ok != 0 && data != IntPtr.Zero && size > 0 && size <= 8 * 1024 * 1024)
@@ -4460,8 +4425,8 @@ internal static class BonDriverNativeProbe
                                     var buffer = new byte[copySize];
                                     Marshal.Copy(data, buffer, 0, copySize);
                                     AnalyzeTsBuffer(buffer, copySize, summary);
-                                    await WriteRecordBufferAsync(recordStream, buffer, copySize, summary, progress).ConfigureAwait(false);
-                                    if (summary.RecordBytesWritten == 0) await TryRecoverRecordStartupZeroOutputAsync("ts_read_but_no_record_output").ConfigureAwait(false);
+                                    await WriteRecordBufferAsync(recordStream, buffer, copySize, summary, progress).ConfigureAwait(true);
+                                    if (summary.RecordBytesWritten == 0) await TryRecoverRecordStartupZeroOutputAsync("ts_read_but_no_record_output").ConfigureAwait(true);
                                     var targetIdentityProven = summary.ExpectedEventId > 0
                                         && summary.ExpectedTargetEventSeen;
                                     var exactPreRecordEventSeen = targetIdentityProven && summary.ExpectedTargetEventDirectSeen;
@@ -4470,10 +4435,10 @@ internal static class BonDriverNativeProbe
                                         : summary.TargetServiceEventsWithShortEvent >= summary.TargetServiceEventMin;
                                     if (isTargetServiceEit && epgCheckReady)
                                     {
-                                        if (!isPreRecordEpgCheckMode || !epgCheckTargetObservationLogged)
+                                        if (!isPreRecordEpgCheckMode || preRecordWarmup.Observe(summary.BytesRead, summary.ObservedExpectedEventStart, summary.ObservedExpectedEventEnd))
                                         {
-                                            await progress("tsvariant_eit_target_service_found", $"result=OK target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} expectedEventId={summary.ExpectedEventId} targetIdentityProven={targetIdentityProven} targetEvidence={summary.ExpectedTargetEventEvidence} exactEventSeen={exactPreRecordEventSeen} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} observedStart={summary.ObservedExpectedEventStart} observedEnd={summary.ObservedExpectedEventEnd} targetEventsReached=True fullNormalEpgMode={isFullNormalEpgMode} lifecycleOwner={(isPreRecordEpgCheckMode ? "host_prerec_execution" : "worker")} action={(isPreRecordEpgCheckMode ? "observe_only_keep_reading_until_host_stop_or_deadline" : "worker_may_complete")} call={callIndex} chunks={summary.ChunksRead}").ConfigureAwait(false);
-                                            if (isPreRecordEpgCheckMode) epgCheckTargetObservationLogged = true;
+                                            await progress("tsvariant_eit_target_service_found", $"result=OK target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} expectedEventId={summary.ExpectedEventId} targetIdentityProven={targetIdentityProven} targetEvidence={summary.ExpectedTargetEventEvidence} exactEventSeen={exactPreRecordEventSeen} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} observedStart={summary.ObservedExpectedEventStart} observedEnd={summary.ObservedExpectedEventEnd} targetReceivedBytes={summary.BytesRead - preRecordWarmup.AdditionalBytes} postTargetBytes={preRecordWarmup.AdditionalBytes} targetEventsReached=True fullNormalEpgMode={isFullNormalEpgMode} lifecycleOwner={(isPreRecordEpgCheckMode ? "host_prerec_execution" : "worker")} action={(isPreRecordEpgCheckMode ? "observe_only_keep_reading_until_host_stop_or_deadline" : "worker_may_complete")} call={callIndex} chunks={summary.ChunksRead}").ConfigureAwait(true);
+                                            
                                         }
                                         // PRE_REC_EXECUTION_OWNER_INVARIANT:
                                         // epg-check worker observes transport/EIT only. It must not decide the
@@ -4483,16 +4448,16 @@ internal static class BonDriverNativeProbe
                                     }
                                     if (isTargetServiceEit && summary.TargetServiceEventsWithShortEvent > 0 && summary.TargetServiceEventsWithShortEvent < summary.TargetServiceEventMin && (callIndex == 1 || callIndex % 100 == 0))
                                     {
-                                        await progress("tsvariant_eit_target_service_wait_more", $"result=WAIT target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} targetEventsReached=False call={callIndex} chunks={summary.ChunksRead}").ConfigureAwait(false);
+                                        await progress("tsvariant_eit_target_service_wait_more", $"result=WAIT target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} targetEventsReached=False call={callIndex} chunks={summary.ChunksRead}").ConfigureAwait(true);
                                     }
                                 }
                                 else
                                 {
                                     summary.EmptyReads++;
-                                    await TryRecoverRecordStartupZeroOutputAsync("getts_empty_or_invalid").ConfigureAwait(false);
+                                    await TryRecoverRecordStartupZeroOutputAsync("getts_empty_or_invalid").ConfigureAwait(true);
                                 }
 
-                                if (remain == 0) await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(false);
+                                if (remain == 0) await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(true);
                             }
                         }
                         else
@@ -4535,11 +4500,11 @@ internal static class BonDriverNativeProbe
                                     if (ready > 0 || waitResult > 0) summary.NonZeroReadyCountSamples++;
                                     if (ready == 0 && waitResult == 0)
                                     {
-                                        if (await TryRecoverRecordStartupZeroOutputAsync("no_ready_no_wait").ConfigureAwait(false))
+                                        if (await TryRecoverRecordStartupZeroOutputAsync("no_ready_no_wait").ConfigureAwait(true))
                                         {
                                             pendingRemain = 0;
                                         }
-                                        await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(false);
+                                        await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(true);
                                         continue;
                                     }
 
@@ -4548,7 +4513,7 @@ internal static class BonDriverNativeProbe
                                     var traceThisCall = ShouldTraceTsReadCall(isRecordModeForLimit, callIndex, false, 0);
                                     if (traceThisCall)
                                     {
-                                        await progress("tsvariant_getts_before", $"variant={summary.Variant} call={callIndex} wait={waitResult} ready={ready} method=buffer_overload_vtable7 continuous=True bufferSize={bufferSize} readyThreshold={summary.ReadyThreshold}").ConfigureAwait(false);
+                                        await progress("tsvariant_getts_before", $"variant={summary.Variant} call={callIndex} wait={waitResult} ready={ready} method=buffer_overload_vtable7 continuous=True bufferSize={bufferSize} readyThreshold={summary.ReadyThreshold}").ConfigureAwait(true);
                                     }
                                     var ok = getTs(driver, unmanagedBuffer, ref size, ref remain);
                                     summary.GetTsCalls++;
@@ -4557,7 +4522,7 @@ internal static class BonDriverNativeProbe
                                     traceThisCall = traceThisCall || ShouldTraceTsReadCall(isRecordModeForLimit, callIndex, ok != 0, size);
                                     if (traceThisCall)
                                     {
-                                        await progress("tsvariant_getts_after", $"variant={summary.Variant} call={callIndex} ok={ok} size={size} remain={remain}").ConfigureAwait(false);
+                                        await progress("tsvariant_getts_after", $"variant={summary.Variant} call={callIndex} ok={ok} size={size} remain={remain}").ConfigureAwait(true);
                                     }
 
                                     if (ok != 0 && size > 0 && size <= bufferSize)
@@ -4568,8 +4533,8 @@ internal static class BonDriverNativeProbe
                                         var buffer = new byte[copySize];
                                         Marshal.Copy(unmanagedBuffer, buffer, 0, copySize);
                                         AnalyzeTsBuffer(buffer, copySize, summary);
-                                        await WriteRecordBufferAsync(recordStream, buffer, copySize, summary, progress).ConfigureAwait(false);
-                                        if (summary.RecordBytesWritten == 0) await TryRecoverRecordStartupZeroOutputAsync("ts_read_but_no_record_output").ConfigureAwait(false);
+                                        await WriteRecordBufferAsync(recordStream, buffer, copySize, summary, progress).ConfigureAwait(true);
+                                        if (summary.RecordBytesWritten == 0) await TryRecoverRecordStartupZeroOutputAsync("ts_read_but_no_record_output").ConfigureAwait(true);
                                         var targetIdentityProven = summary.ExpectedEventId > 0
                                             && summary.ExpectedTargetEventSeen;
                                         var exactPreRecordEventSeen = targetIdentityProven && summary.ExpectedTargetEventDirectSeen;
@@ -4578,10 +4543,10 @@ internal static class BonDriverNativeProbe
                                             : summary.TargetServiceEventsWithShortEvent >= summary.TargetServiceEventMin;
                                         if (isTargetServiceEit && epgCheckReady)
                                         {
-                                            if (!isPreRecordEpgCheckMode || !epgCheckTargetObservationLogged)
+                                            if (!isPreRecordEpgCheckMode || preRecordWarmup.Observe(summary.BytesRead, summary.ObservedExpectedEventStart, summary.ObservedExpectedEventEnd))
                                             {
-                                                await progress("tsvariant_eit_target_service_found", $"result=OK target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} expectedEventId={summary.ExpectedEventId} targetIdentityProven={targetIdentityProven} targetEvidence={summary.ExpectedTargetEventEvidence} exactEventSeen={exactPreRecordEventSeen} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} observedStart={summary.ObservedExpectedEventStart} observedEnd={summary.ObservedExpectedEventEnd} targetEventsReached=True fullNormalEpgMode={isFullNormalEpgMode} lifecycleOwner={(isPreRecordEpgCheckMode ? "host_prerec_execution" : "worker")} action={(isPreRecordEpgCheckMode ? "observe_only_keep_reading_until_host_stop_or_deadline" : "worker_may_complete")} call={callIndex} chunks={summary.ChunksRead}").ConfigureAwait(false);
-                                                if (isPreRecordEpgCheckMode) epgCheckTargetObservationLogged = true;
+                                                await progress("tsvariant_eit_target_service_found", $"result=OK target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} expectedEventId={summary.ExpectedEventId} targetIdentityProven={targetIdentityProven} targetEvidence={summary.ExpectedTargetEventEvidence} exactEventSeen={exactPreRecordEventSeen} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} observedStart={summary.ObservedExpectedEventStart} observedEnd={summary.ObservedExpectedEventEnd} targetReceivedBytes={summary.BytesRead - preRecordWarmup.AdditionalBytes} postTargetBytes={preRecordWarmup.AdditionalBytes} targetEventsReached=True fullNormalEpgMode={isFullNormalEpgMode} lifecycleOwner={(isPreRecordEpgCheckMode ? "host_prerec_execution" : "worker")} action={(isPreRecordEpgCheckMode ? "observe_only_keep_reading_until_host_stop_or_deadline" : "worker_may_complete")} call={callIndex} chunks={summary.ChunksRead}").ConfigureAwait(true);
+                                                
                                             }
                                             // PRE_REC_EXECUTION_OWNER_INVARIANT:
                                             // epg-check worker observes transport/EIT only. It must not decide the
@@ -4593,10 +4558,10 @@ internal static class BonDriverNativeProbe
                                     else
                                     {
                                         summary.EmptyReads++;
-                                        await TryRecoverRecordStartupZeroOutputAsync("getts_empty_or_invalid").ConfigureAwait(false);
+                                        await TryRecoverRecordStartupZeroOutputAsync("getts_empty_or_invalid").ConfigureAwait(true);
                                     }
 
-                                    if (remain == 0) await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(false);
+                                    if (remain == 0) await Task.Delay(tsDrainPolicy.IdleDelayMs).ConfigureAwait(true);
                                 }
                             }
                             finally
@@ -4608,8 +4573,8 @@ internal static class BonDriverNativeProbe
                         if (summary.RecordStopRequested)
                         {
                             summary.RecordStopAcceptedAt ??= DateTimeOffset.Now;
-                            await progress("record_stop_signal_seen", $"result=STOP_REQUESTED reason={summary.RecordStopReason} bytesWritten={summary.RecordBytesWritten} chunksWritten={summary.RecordChunksWritten} rule=release_contract").ConfigureAwait(false);
-                            await MarkRecordShutdownStageAsync(summary, progress, "stop_signal_accepted", $"reason={summary.RecordStopReason}").ConfigureAwait(false);
+                            await progress("record_stop_signal_seen", $"result=STOP_REQUESTED reason={summary.RecordStopReason} bytesWritten={summary.RecordBytesWritten} chunksWritten={summary.RecordChunksWritten} rule=release_contract").ConfigureAwait(true);
+                            await MarkRecordShutdownStageAsync(summary, progress, "stop_signal_accepted", $"reason={summary.RecordStopReason}").ConfigureAwait(true);
                         }
 
                         summary.PsiMinimalOk = !isPsiMinimal || (summary.PatSeen && summary.PmtSeen && summary.SdtSeen && summary.EitSeen);
@@ -4640,7 +4605,7 @@ internal static class BonDriverNativeProbe
                         FinalizeTsReadOutcome(summary, isEpgCheckMode, isEpgNormalize, isEitMinimal, isTargetServiceEit, readSecondsLimit);
                         if (recordStream is not null && summary.RecordDescrambler is not null && summary.RecordDescrambler.Available)
                         {
-                            await MarkRecordShutdownStageAsync(summary, progress, "b25_flush_enter", "phase=before_b25_flush").ConfigureAwait(false);
+                            await MarkRecordShutdownStageAsync(summary, progress, "b25_flush_enter", "phase=before_b25_flush").ConfigureAwait(true);
                             var flushed = summary.RecordDescrambler.Flush();
                             summary.ExternalB25FlushCalls++;
                             if (flushed.Ok && flushed.Data.Length > 0)
@@ -4678,7 +4643,7 @@ internal static class BonDriverNativeProbe
                                         flushBytes.AsMemory(0, flushLength),
                                         broadFlushBytes.AsMemory(0, broadFlushLength),
                                         summary,
-                                        progress).ConfigureAwait(false);
+                                        progress).ConfigureAwait(true);
                                     if (primaryFlushBytesWritten > 0)
                                     {
                                         summary.RecordBytesWritten += primaryFlushBytesWritten;
@@ -4686,42 +4651,42 @@ internal static class BonDriverNativeProbe
                                     }
                                 }
                             }
-                            await progress("record_b25_flush", $"result={(flushed.Ok ? "OK" : "NG")} bytes={flushed.Data.Length} flushCalls={summary.ExternalB25FlushCalls} flushBytes={summary.ExternalB25FlushBytes} serviceScopeReady={summary.RecordServiceScopeReady} mediaPackets={summary.RecordServiceScopeMediaPackets} rule=release_contract").ConfigureAwait(false);
-                            await MarkRecordShutdownStageAsync(summary, progress, "b25_flush_exit", $"result={(flushed.Ok ? "OK" : "NG")} flushBytes={summary.ExternalB25FlushBytes}").ConfigureAwait(false);
+                            await progress("record_b25_flush", $"result={(flushed.Ok ? "OK" : "NG")} bytes={flushed.Data.Length} flushCalls={summary.ExternalB25FlushCalls} flushBytes={summary.ExternalB25FlushBytes} serviceScopeReady={summary.RecordServiceScopeReady} mediaPackets={summary.RecordServiceScopeMediaPackets} rule=release_contract").ConfigureAwait(true);
+                            await MarkRecordShutdownStageAsync(summary, progress, "b25_flush_exit", $"result={(flushed.Ok ? "OK" : "NG")} flushBytes={summary.ExternalB25FlushBytes}").ConfigureAwait(true);
                         }
                         if (recordStream is not null && string.Equals(summary.Mode, "record", StringComparison.OrdinalIgnoreCase))
                         {
-                            await MarkRecordShutdownStageAsync(summary, progress, "record_stream_flush_enter", "phase=before_record_stream_flush").ConfigureAwait(false);
-                            await recordStream.FlushAsync().ConfigureAwait(false);
-                            await MarkRecordShutdownStageAsync(summary, progress, "record_stream_flush_exit", "result=OK").ConfigureAwait(false);
+                            await MarkRecordShutdownStageAsync(summary, progress, "record_stream_flush_enter", "phase=before_record_stream_flush").ConfigureAwait(true);
+                            await recordStream.FlushAsync().ConfigureAwait(true);
+                            await MarkRecordShutdownStageAsync(summary, progress, "record_stream_flush_exit", "result=OK").ConfigureAwait(true);
                         }
 
-                        await progress("tsvariant_continuous_summary", $"result={(summary.BytesRead > 0 && summary.PacketsRead > 0 && summary.SyncErrors == 0 ? "OK" : "NG")} variant={summary.Variant} calls={summary.GetTsCalls} empty={summary.EmptyReads} bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} tei={summary.TransportErrorPackets} scrambledLike={summary.ScrambledLikePackets} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} lastReady={summary.LastReadyCount} lastRemain={summary.LastRemain} readSecondsLimit={readSecondsLimit} hardDeadline={(summary.PreRecordHardDeadlineUtc?.ToString("O") ?? "-")} maxChunks={maxChunks} highThroughputTsDrain={tsDrainPolicy.HighThroughput} waitMs={tsDrainPolicy.WaitMs} idleDelayMs={tsDrainPolicy.IdleDelayMs} backlogImmediateDrain={tsDrainPolicy.BacklogImmediateDrain} externalB25Available={summary.ExternalB25Available} externalB25Loaded={summary.ExternalB25LoadedPath ?? "-"} externalB25DecodeCalls={summary.ExternalB25DecodeCalls} externalB25DecodeOk={summary.ExternalB25DecodeOk} externalB25Passthrough={summary.ExternalB25Passthrough} externalB25FlushBytes={summary.ExternalB25FlushBytes} rule=release_contract").ConfigureAwait(false);
+                        await progress("tsvariant_continuous_summary", $"result={(summary.BytesRead > 0 && summary.PacketsRead > 0 && summary.SyncErrors == 0 ? "OK" : "NG")} variant={summary.Variant} calls={summary.GetTsCalls} empty={summary.EmptyReads} bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} tei={summary.TransportErrorPackets} scrambledLike={summary.ScrambledLikePackets} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} lastReady={summary.LastReadyCount} lastRemain={summary.LastRemain} readSecondsLimit={readSecondsLimit} hardDeadline={(summary.PreRecordHardDeadlineUtc?.ToString("O") ?? "-")} maxChunks={maxChunks} highThroughputTsDrain={tsDrainPolicy.HighThroughput} waitMs={tsDrainPolicy.WaitMs} idleDelayMs={tsDrainPolicy.IdleDelayMs} backlogImmediateDrain={tsDrainPolicy.BacklogImmediateDrain} externalB25Available={summary.ExternalB25Available} externalB25Loaded={summary.ExternalB25LoadedPath ?? "-"} externalB25DecodeCalls={summary.ExternalB25DecodeCalls} externalB25DecodeOk={summary.ExternalB25DecodeOk} externalB25Passthrough={summary.ExternalB25Passthrough} externalB25FlushBytes={summary.ExternalB25FlushBytes} rule=release_contract").ConfigureAwait(true);
                         if (isPsiMinimal)
                         {
-                            await progress("tsvariant_psi_minimal_summary", $"result={(summary.PsiMinimalOk ? "OK" : "NG")} pat={summary.PatSeen}/{summary.PatSections} pmt={summary.PmtSeen}/{summary.PmtSections} sdt={summary.SdtSeen}/{summary.SdtSections} eit={summary.EitSeen}/{summary.EitSections} nitPackets={summary.NitPackets} pmtPids={string.Join(',', summary.PmtPids)} streamPids={string.Join(',', summary.StreamPids.Take(16))}").ConfigureAwait(false);
+                            await progress("tsvariant_psi_minimal_summary", $"result={(summary.PsiMinimalOk ? "OK" : "NG")} pat={summary.PatSeen}/{summary.PatSections} pmt={summary.PmtSeen}/{summary.PmtSections} sdt={summary.SdtSeen}/{summary.SdtSections} eit={summary.EitSeen}/{summary.EitSections} nitPackets={summary.NitPackets} pmtPids={string.Join(',', summary.PmtPids)} streamPids={string.Join(',', summary.StreamPids.Take(16))}").ConfigureAwait(true);
                         }
                         if (isEitMinimal)
                         {
                             var first = summary.EitEvents.FirstOrDefault();
                             var firstText = first is null ? "-" : $"eventId={first.EventId} running={first.RunningStatus} freeCa={first.FreeCaMode} descLen={first.DescriptorLoopLength} short={first.ShortEventDescriptorSeen} nameRaw={first.ShortEventNameRawLength} textRaw={first.ShortEventTextRawLength}";
-                            await progress("tsvariant_eit_minimal_decode_summary", $"result={(summary.EitMinimalDecodeOk ? "OK" : "NG")} events={summary.EitEventsDecoded} shortEvent={summary.EitEventsWithShortEvent} samples={summary.EitEvents.Count} serviceIdCounts={FormatIntCounts(summary.EitServiceIdCounts)} tableIdCounts={FormatIntCounts(summary.EitTableIdCounts)} actualOther={FormatStringCounts(summary.EitActualOtherCounts, 16)} first={firstText}").ConfigureAwait(false);
-                            await progress("tsvariant_eit_service_id_map", $"tableServiceCounts={FormatStringCounts(summary.EitTableIdServiceIdCounts, 24)} tripletCounts={FormatStringCounts(summary.EitTripletCounts, 24)} targetTsServiceCounts={FormatStringCounts(summary.EitTargetTransportServiceCounts, 24)}").ConfigureAwait(false);
+                            await progress("tsvariant_eit_minimal_decode_summary", $"result={(summary.EitMinimalDecodeOk ? "OK" : "NG")} events={summary.EitEventsDecoded} shortEvent={summary.EitEventsWithShortEvent} samples={summary.EitEvents.Count} serviceIdCounts={FormatIntCounts(summary.EitServiceIdCounts)} tableIdCounts={FormatIntCounts(summary.EitTableIdCounts)} actualOther={FormatStringCounts(summary.EitActualOtherCounts, 16)} first={firstText}").ConfigureAwait(true);
+                            await progress("tsvariant_eit_service_id_map", $"tableServiceCounts={FormatStringCounts(summary.EitTableIdServiceIdCounts, 24)} tripletCounts={FormatStringCounts(summary.EitTripletCounts, 24)} targetTsServiceCounts={FormatStringCounts(summary.EitTargetTransportServiceCounts, 24)}").ConfigureAwait(true);
                             if (isTargetServiceEit)
                             {
                                 var targetFirst = summary.TargetServiceEitEvents.FirstOrDefault();
                                 var targetFirstText = targetFirst is null ? "-" : $"eventId={targetFirst.EventId} running={targetFirst.RunningStatus} freeCa={targetFirst.FreeCaMode} descLen={targetFirst.DescriptorLoopLength} short={targetFirst.ShortEventDescriptorSeen} nameRaw={targetFirst.ShortEventNameRawLength} textRaw={targetFirst.ShortEventTextRawLength}";
-                                await progress("tsvariant_eit_target_service_summary", $"result={(summary.TargetServiceEitPriorityOk ? "OK" : "TARGET_NOT_SEEN")} waitResult={summary.TargetServiceEitWaitResult} target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} tripletMatched={summary.TargetMatchedFromTripletCount} eventListMatched={summary.TargetMatchedEventListCount} samples={summary.TargetServiceEitEvents.Count} serviceIdCounts={FormatIntCounts(summary.EitServiceIdCounts)} tableServiceCounts={FormatStringCounts(summary.EitTableIdServiceIdCounts, 16)} tripletCounts={FormatStringCounts(summary.EitTripletCounts, 16)} actualOther={FormatStringCounts(summary.EitActualOtherCounts, 16)} targetTsServiceCounts={FormatStringCounts(summary.EitTargetTransportServiceCounts, 16)} first={targetFirstText}").ConfigureAwait(false);
+                                await progress("tsvariant_eit_target_service_summary", $"result={(summary.TargetServiceEitPriorityOk ? "OK" : "TARGET_NOT_SEEN")} waitResult={summary.TargetServiceEitWaitResult} target={summary.TargetOriginalNetworkId}/{summary.TargetTransportStreamId}/{summary.TargetServiceId} targetEvents={summary.TargetServiceEventsDecoded} targetShortEvent={summary.TargetServiceEventsWithShortEvent} targetEventsMin={summary.TargetServiceEventMin} tripletMatched={summary.TargetMatchedFromTripletCount} eventListMatched={summary.TargetMatchedEventListCount} samples={summary.TargetServiceEitEvents.Count} serviceIdCounts={FormatIntCounts(summary.EitServiceIdCounts)} tableServiceCounts={FormatStringCounts(summary.EitTableIdServiceIdCounts, 16)} tripletCounts={FormatStringCounts(summary.EitTripletCounts, 16)} actualOther={FormatStringCounts(summary.EitActualOtherCounts, 16)} targetTsServiceCounts={FormatStringCounts(summary.EitTargetTransportServiceCounts, 16)} first={targetFirstText}").ConfigureAwait(true);
                                 if (isAribDecode)
                                 {
                                     var decodedName = targetFirst?.ShortEventName ?? string.Empty;
                                     var decodedText = targetFirst?.ShortEventText ?? string.Empty;
-                                    await progress("tsvariant_arib_short_event_decode_summary", $"result={(summary.AribShortEventDecodeOk ? "OK" : "NG")} decoder={summary.AribDecoderName} targetDecoded={summary.TargetServiceEventsWithDecodedShortEvent}/{summary.TargetServiceEventsWithShortEvent} allDecoded={summary.EitEventsWithDecodedShortEvent}/{summary.EitEventsWithShortEvent} name={decodedName} text={decodedText}").ConfigureAwait(false);
+                                    await progress("tsvariant_arib_short_event_decode_summary", $"result={(summary.AribShortEventDecodeOk ? "OK" : "NG")} decoder={summary.AribDecoderName} targetDecoded={summary.TargetServiceEventsWithDecodedShortEvent}/{summary.TargetServiceEventsWithShortEvent} allDecoded={summary.EitEventsWithDecodedShortEvent}/{summary.EitEventsWithShortEvent} name={decodedName} text={decodedText}").ConfigureAwait(true);
                                     if (isEpgNormalize)
                                     {
                                         var normalized = summary.TargetServiceIntermediateEvents.FirstOrDefault();
                                         var normalizedText = normalized is null ? "-" : $"key={normalized.EventKey} start={normalized.StartTime} end={normalized.EndTime} duration={normalized.DurationSeconds} title={normalized.Title} dbReady={normalized.DbWriteReady} validation={normalized.Validation}";
-                                        await progress("tsvariant_epg_intermediate_model_summary", $"result={(summary.EpgIntermediateModelOk ? "OK" : "NG")} targetBuilt={summary.TargetServiceIntermediateEventsBuilt} allBuilt={summary.EpgIntermediateEventsBuilt} first={normalizedText}").ConfigureAwait(false);
+                                        await progress("tsvariant_epg_intermediate_model_summary", $"result={(summary.EpgIntermediateModelOk ? "OK" : "NG")} targetBuilt={summary.TargetServiceIntermediateEventsBuilt} allBuilt={summary.EpgIntermediateEventsBuilt} first={normalizedText}").ConfigureAwait(true);
                                     }
                                 }
                             }
@@ -4746,28 +4711,28 @@ internal static class BonDriverNativeProbe
                             if (ready >= summary.ReadyThreshold)
                             {
                                 summary.ReadyThresholdReached = true;
-                                await progress("tsvariant_ready_threshold_reached", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                                await progress("tsvariant_ready_threshold_reached", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(true);
                                 break;
                             }
                             if (sample == 1 || sample % 10 == 0 || ready > 0 || waitResult > 0)
                             {
-                                await progress("tsvariant_ready_threshold_wait", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                                await progress("tsvariant_ready_threshold_wait", $"variant={summary.Variant} sample={sample} threshold={summary.ReadyThreshold} wait={waitResult} ready={ready}").ConfigureAwait(true);
                             }
-                            await Task.Delay(10).ConfigureAwait(false);
+                            await Task.Delay(10).ConfigureAwait(true);
                         }
 
-                        await progress("tsvariant_getts_ready_gate", $"variant={summary.Variant} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} samples={summary.ReadyCountSamples} wait={waitResult} ready={ready}").ConfigureAwait(false);
+                        await progress("tsvariant_getts_ready_gate", $"variant={summary.Variant} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} samples={summary.ReadyCountSamples} wait={waitResult} ready={ready}").ConfigureAwait(true);
 
                         if (isPointer)
                         {
                             var getTs = Marshal.GetDelegateForFunctionPointer<GetTsStreamPtrDelegate>(getTsPtr6);
-                            await progress("tsvariant_getts_before", $"variant={summary.Variant} wait={waitResult} ready={ready} method=pointer_overload_vtable6 singleCall=True readyThreshold={summary.ReadyThreshold}").ConfigureAwait(false);
+                            await progress("tsvariant_getts_before", $"variant={summary.Variant} wait={waitResult} ready={ready} method=pointer_overload_vtable6 singleCall=True readyThreshold={summary.ReadyThreshold}").ConfigureAwait(true);
                             IntPtr data = IntPtr.Zero;
                             uint size = 0;
                             uint remain = 0;
                             var ok = getTs(driver, out data, out size, out remain);
                             summary.LastRemain = remain;
-                            await progress("tsvariant_getts_after", $"variant={summary.Variant} ok={ok} data=0x{data.ToInt64():X} size={size} remain={remain}").ConfigureAwait(false);
+                            await progress("tsvariant_getts_after", $"variant={summary.Variant} ok={ok} data=0x{data.ToInt64():X} size={size} remain={remain}").ConfigureAwait(true);
 
                             if (ok != 0 && data != IntPtr.Zero && size > 0 && size <= 8 * 1024 * 1024)
                             {
@@ -4790,10 +4755,10 @@ internal static class BonDriverNativeProbe
                             {
                                 uint size = (uint)bufferSize;
                                 uint remain = 0;
-                                await progress("tsvariant_getts_before", $"variant={summary.Variant} wait={waitResult} ready={ready} method=buffer_overload_vtable7 singleCall=True bufferSize={bufferSize} readyThreshold={summary.ReadyThreshold}").ConfigureAwait(false);
+                                await progress("tsvariant_getts_before", $"variant={summary.Variant} wait={waitResult} ready={ready} method=buffer_overload_vtable7 singleCall=True bufferSize={bufferSize} readyThreshold={summary.ReadyThreshold}").ConfigureAwait(true);
                                 var ok = getTs(driver, unmanagedBuffer, ref size, ref remain);
                                 summary.LastRemain = remain;
-                                await progress("tsvariant_getts_after", $"variant={summary.Variant} ok={ok} size={size} remain={remain}").ConfigureAwait(false);
+                                await progress("tsvariant_getts_after", $"variant={summary.Variant} ok={ok} size={size} remain={remain}").ConfigureAwait(true);
                                 if (ok != 0 && size > 0 && size <= bufferSize)
                                 {
                                     summary.ChunksRead++;
@@ -4812,7 +4777,7 @@ internal static class BonDriverNativeProbe
                             }
                         }
 
-                        await progress("tsvariant_summary", $"result={(summary.TsReadOk ? "OK" : "NG")} variant={summary.Variant} bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} lastReady={summary.LastReadyCount}").ConfigureAwait(false);
+                        await progress("tsvariant_summary", $"result={(summary.TsReadOk ? "OK" : "NG")} variant={summary.Variant} bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples} threshold={summary.ReadyThreshold} reached={summary.ReadyThresholdReached} lastReady={summary.LastReadyCount}").ConfigureAwait(true);
                     }
                     else if (summary.Variant.Equals("pointer-vtable6-single", StringComparison.OrdinalIgnoreCase)
                              || summary.Variant.Equals("pointer-vtable7-single", StringComparison.OrdinalIgnoreCase))
@@ -4824,14 +4789,14 @@ internal static class BonDriverNativeProbe
                         var ready = getReady(driver);
                         summary.ReadyCountSamples++;
                         if (ready > 0 || waitResult > 0) summary.NonZeroReadyCountSamples++;
-                        await progress("tsvariant_getts_before", $"variant={summary.Variant} wait={waitResult} ready={ready} method=pointer_overload_vtable{vtableIndex} singleCall=True").ConfigureAwait(false);
+                        await progress("tsvariant_getts_before", $"variant={summary.Variant} wait={waitResult} ready={ready} method=pointer_overload_vtable{vtableIndex} singleCall=True").ConfigureAwait(true);
 
                         IntPtr data = IntPtr.Zero;
                         uint size = 0;
                         uint remain = 0;
                         var ok = getTs(driver, out data, out size, out remain);
                         summary.LastRemain = remain;
-                        await progress("tsvariant_getts_after", $"variant={summary.Variant} ok={ok} data=0x{data.ToInt64():X} size={size} remain={remain}").ConfigureAwait(false);
+                        await progress("tsvariant_getts_after", $"variant={summary.Variant} ok={ok} data=0x{data.ToInt64():X} size={size} remain={remain}").ConfigureAwait(true);
 
                         if (ok != 0 && data != IntPtr.Zero && size > 0 && size <= 8 * 1024 * 1024)
                         {
@@ -4845,7 +4810,7 @@ internal static class BonDriverNativeProbe
 
                         summary.TsReadOk = ok != 0 && summary.BytesRead > 0;
                         if (!summary.TsReadOk) summary.Error = $"GetTsStream single-call returned false or empty. variant={summary.Variant}";
-                        await progress("tsvariant_summary", $"result={(summary.TsReadOk ? "OK" : "NG")} variant={summary.Variant} bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples}").ConfigureAwait(false);
+                        await progress("tsvariant_summary", $"result={(summary.TsReadOk ? "OK" : "NG")} variant={summary.Variant} bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples}").ConfigureAwait(true);
                     }
                     else if (summary.Variant.Equals("buffer-vtable7-single", StringComparison.OrdinalIgnoreCase))
                     {
@@ -4860,10 +4825,10 @@ internal static class BonDriverNativeProbe
                         {
                             uint size = (uint)bufferSize;
                             uint remain = 0;
-                            await progress("tsvariant_getts_before", $"variant=buffer-vtable7-single wait={waitResult} ready={ready} method=buffer_overload_vtable7 singleCall=True bufferSize={bufferSize}").ConfigureAwait(false);
+                            await progress("tsvariant_getts_before", $"variant=buffer-vtable7-single wait={waitResult} ready={ready} method=buffer_overload_vtable7 singleCall=True bufferSize={bufferSize}").ConfigureAwait(true);
                             var ok = getTs(driver, unmanagedBuffer, ref size, ref remain);
                             summary.LastRemain = remain;
-                            await progress("tsvariant_getts_after", $"variant=buffer-vtable7-single ok={ok} size={size} remain={remain}").ConfigureAwait(false);
+                            await progress("tsvariant_getts_after", $"variant=buffer-vtable7-single ok={ok} size={size} remain={remain}").ConfigureAwait(true);
 
                             if (ok != 0 && size > 0 && size <= bufferSize)
                             {
@@ -4877,7 +4842,7 @@ internal static class BonDriverNativeProbe
 
                             summary.TsReadOk = ok != 0 && summary.BytesRead > 0;
                             if (!summary.TsReadOk) summary.Error = "GetTsStream buffer single-call returned false or empty.";
-                            await progress("tsvariant_summary", $"result={(summary.TsReadOk ? "OK" : "NG")} variant=buffer-vtable7-single bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples}").ConfigureAwait(false);
+                            await progress("tsvariant_summary", $"result={(summary.TsReadOk ? "OK" : "NG")} variant=buffer-vtable7-single bytes={summary.BytesRead} chunks={summary.ChunksRead} packets={summary.PacketsRead} syncErrors={summary.SyncErrors} readyNonZero={summary.NonZeroReadyCountSamples}/{summary.ReadyCountSamples}").ConfigureAwait(true);
                         }
                         finally
                         {
@@ -4888,7 +4853,7 @@ internal static class BonDriverNativeProbe
                     {
                         summary.TsReadOk = false;
                         summary.Error = $"Unsupported GetTsStream variant: {summary.Variant}";
-                        await progress("tsvariant_summary", $"result=NG reason=unsupported_variant variant={summary.Variant}").ConfigureAwait(false);
+                        await progress("tsvariant_summary", $"result=NG reason=unsupported_variant variant={summary.Variant}").ConfigureAwait(true);
                     }
                 }
 
@@ -4896,7 +4861,7 @@ internal static class BonDriverNativeProbe
         catch (Exception ex)
         {
             summary.Error = ex.Message;
-            await progress("integrated_ts_runtime_failed", $"type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+            await progress("integrated_ts_runtime_failed", $"type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
         }
         finally
         {
@@ -4908,11 +4873,11 @@ internal static class BonDriverNativeProbe
                         summary,
                         progress,
                         "teardown",
-                        "serialize_close_release_against_cross_wave_native_transition").ConfigureAwait(false);
+                        "serialize_close_release_against_cross_wave_native_transition").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("epg_native_boundary_failed", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=continue_native_cleanup_to_avoid_resource_leak scope=all_waves rule=physical_epg_native_boundary_contract").ConfigureAwait(false);
+                    await progress("epg_native_boundary_failed", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=continue_native_cleanup_to_avoid_resource_leak scope=all_waves rule=physical_epg_native_boundary_contract").ConfigureAwait(true);
                 }
             }
             else if (recordingNativeTransitionEnabled && recordingNativeTransitionLease is null)
@@ -4923,11 +4888,11 @@ internal static class BonDriverNativeProbe
                         summary,
                         progress,
                         "teardown",
-                        "publish_record_native_teardown_before_cross_wave_epg_transition").ConfigureAwait(false);
+                        "publish_record_native_teardown_before_cross_wave_epg_transition").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("record_native_transition_boundary_failed", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=continue_native_cleanup_to_avoid_resource_leak scope=all_waves rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(false);
+                    await progress("record_native_transition_boundary_failed", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} type={ex.GetType().Name} message={ex.Message} action=continue_native_cleanup_to_avoid_resource_leak scope=all_waves rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(true);
                 }
             }
 
@@ -4940,16 +4905,16 @@ internal static class BonDriverNativeProbe
             {
                 try
                 {
-                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_close_enter", "phase=before_close_tuner").ConfigureAwait(false);
+                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_close_enter",  $"phase=before_close_tuner managedThreadId={Environment.CurrentManagedThreadId}").ConfigureAwait(true);
                     closeTuner(driver);
                     summary.CloseTunerCalled = true;
                     tunerOpened = false;
-                    await progress("tsvariant_close_tuner", "result=CALLED").ConfigureAwait(false);
-                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_close_exit", "result=CALLED").ConfigureAwait(false);
+                    await progress("tsvariant_close_tuner", "result=CALLED").ConfigureAwait(true);
+                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_close_exit", "result=CALLED").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("tsvariant_close_tuner", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+                    await progress("tsvariant_close_tuner", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
                 }
             }
 
@@ -4957,16 +4922,16 @@ internal static class BonDriverNativeProbe
             {
                 try
                 {
-                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_release_enter", "phase=before_release").ConfigureAwait(false);
+                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_release_enter", "phase=before_release").ConfigureAwait(true);
                     releaseDriver(driver);
                     summary.ReleaseCalled = true;
                     driver = IntPtr.Zero;
-                    await progress("tsvariant_release", "result=CALLED").ConfigureAwait(false);
-                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_release_exit", "result=CALLED").ConfigureAwait(false);
+                    await progress("tsvariant_release", "result=CALLED").ConfigureAwait(true);
+                    await MarkRecordShutdownStageAsync(summary, progress, "bon_driver_release_exit", "result=CALLED").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("tsvariant_release", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+                    await progress("tsvariant_release", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
                 }
             }
 
@@ -4975,53 +4940,53 @@ internal static class BonDriverNativeProbe
             try
             {
                 Environment.CurrentDirectory = previousCwd;
-                await MarkRecordShutdownStageAsync(summary, progress, "worker_cwd_restore", "result=OK phase=after_bondriver_release_before_free_library").ConfigureAwait(false);
-                await progress("worker_current_directory_restore", "result=OK phase=after_bondriver_release_before_free_library").ConfigureAwait(false);
+                await MarkRecordShutdownStageAsync(summary, progress, "worker_cwd_restore", "result=OK phase=after_bondriver_release_before_free_library").ConfigureAwait(true);
+                await progress("worker_current_directory_restore", "result=OK phase=after_bondriver_release_before_free_library").ConfigureAwait(true);
             }
             catch (Exception ex)
             {
-                await progress("worker_current_directory_restore", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+                await progress("worker_current_directory_restore", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
             }
 
             if (summary.RecordDescrambler is not null)
             {
                 try
                 {
-                    await MarkRecordShutdownStageAsync(summary, progress, "b25_decoder_dispose_enter", "phase=before_b25_dispose").ConfigureAwait(false);
+                    await MarkRecordShutdownStageAsync(summary, progress, "b25_decoder_dispose_enter", "phase=before_b25_dispose").ConfigureAwait(true);
                     summary.RecordDescrambler.Dispose();
-                    await MarkRecordShutdownStageAsync(summary, progress, "b25_decoder_dispose_exit", "result=CALLED").ConfigureAwait(false);
-                    await progress("record_b25_decoder_release", $"result=CALLED loaded={summary.ExternalB25LoadedPath ?? "-"} rule=release_contract").ConfigureAwait(false);
+                    await MarkRecordShutdownStageAsync(summary, progress, "b25_decoder_dispose_exit", "result=CALLED").ConfigureAwait(true);
+                    await progress("record_b25_decoder_release", $"result=CALLED loaded={summary.ExternalB25LoadedPath ?? "-"} rule=release_contract").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("record_b25_decoder_release", $"result=ERROR type={ex.GetType().Name} message={ex.Message} rule=release_contract").ConfigureAwait(false);
+                    await progress("record_b25_decoder_release", $"result=ERROR type={ex.GetType().Name} message={ex.Message} rule=release_contract").ConfigureAwait(true);
                 }
             }
             if (module != IntPtr.Zero)
             {
                 try
                 {
-                    await MarkRecordShutdownStageAsync(summary, progress, "free_library_enter", "phase=before_free_library").ConfigureAwait(false);
+                    await MarkRecordShutdownStageAsync(summary, progress, "free_library_enter", "phase=before_free_library").ConfigureAwait(true);
                     summary.FreeLibraryCalled = FreeLibrary(module);
-                    await MarkRecordShutdownStageAsync(summary, progress, "free_library_exit", $"result={(summary.FreeLibraryCalled ? "CALLED" : "NG")}").ConfigureAwait(false);
-                    await progress("tsvariant_free_library", $"result={(summary.FreeLibraryCalled ? "CALLED" : "NG")}").ConfigureAwait(false);
+                    await MarkRecordShutdownStageAsync(summary, progress, "free_library_exit", $"result={(summary.FreeLibraryCalled ? "CALLED" : "NG")}").ConfigureAwait(true);
+                    await progress("tsvariant_free_library", $"result={(summary.FreeLibraryCalled ? "CALLED" : "NG")}").ConfigureAwait(true);
                 }
                 catch (Exception ex)
                 {
-                    await progress("tsvariant_free_library", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(false);
+                    await progress("tsvariant_free_library", $"result=ERROR type={ex.GetType().Name} message={ex.Message}").ConfigureAwait(true);
                 }
             }
             if (epgNativeBoundaryLease is not null)
             {
                 epgNativeBoundaryLease.Dispose();
                 epgNativeBoundaryLease = null;
-                await progress("epg_native_boundary_exit", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=native_teardown_complete scope=all_waves owner=process_file_handle rule=physical_epg_native_boundary_contract").ConfigureAwait(false);
+                await progress("epg_native_boundary_exit", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=native_teardown_complete scope=all_waves owner=process_file_handle rule=physical_epg_native_boundary_contract").ConfigureAwait(true);
             }
             if (recordingNativeTransitionLease is not null)
             {
                 recordingNativeTransitionLease.Dispose();
                 recordingNativeTransitionLease = null;
-                await progress("record_native_transition_boundary_exit", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=record_native_teardown_complete_allow_epg_transition scope=all_waves owner=shared_process_file_handle fixedDelayMs=0 rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(false);
+                await progress("record_native_transition_boundary_exit", $"phase=teardown group={NormalizeEpgNativeBoundaryGroup(summary.Group)} action=record_native_teardown_complete_allow_epg_transition scope=all_waves owner=shared_process_file_handle fixedDelayMs=0 rule=cross_wave_native_transition_handoff_contract").ConfigureAwait(true);
             }
 
         }
@@ -5934,19 +5899,7 @@ internal sealed class WorkerProgress
 
 internal sealed class RecordingWorkerResult
 {
-    // runtime statsは1サンプル=1物理行のJSONL正本です。
-    // 整形出力を流用すると1オブジェクトが複数行へ分割され、
-    // timeline readerが各物理行を独立JSONとして読めなくなるため、必ず非整形で保存します。
-    private static readonly JsonSerializerOptions RuntimeStatsJsonlOptions = new()
-    {
-        WriteIndented = false,
-        PropertyNameCaseInsensitive = true,
-        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
-    };
-
-    public bool Success { get; set; }
+public bool Success { get; set; }
     public string OutputPath { get; set; } = string.Empty;
     public string StartedAt { get; set; } = string.Empty;
     public string EndedAt { get; set; } = string.Empty;
@@ -6112,8 +6065,7 @@ internal sealed class RecordingWorkerResult
                 failure = summary.Error,
                 workerPid = Environment.ProcessId
             };
-            var line = JsonSerializer.Serialize(payload, RuntimeStatsJsonlOptions).ReplaceLineEndings(string.Empty);
-            File.AppendAllText(summary.RuntimeStatsPath, line + Environment.NewLine);
+            TvAIr.Storage.RecordingRuntimeJsonl.Append(summary.RuntimeStatsPath, payload);
             summary.RuntimeStatsLastEmittedAt = at;
             summary.RuntimeStatsEmitted++;
             summary.RuntimeStatsLastError = string.Empty;

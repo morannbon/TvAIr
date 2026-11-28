@@ -5,14 +5,14 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width, initial-scale=1.0" name="viewport"/>
 <title>TvAIr ヘルプ</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.0"/>
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.0"/>
-<link href="/tvair-ui-foundation.css?v=1.3.0" rel="stylesheet"/>
-<link href="/tvair-theme-contract.css?v=1.3.0" rel="stylesheet"/>
-<link href="/tvair-ui-modules.css?v=1.3.0" rel="stylesheet"/>
-<link href="/tvair-help.css?v=1.3.0" rel="stylesheet"/>
-<link href="/tvair-notification.css?v=1.3.0" rel="stylesheet"/>
-<script src="/tvair-theme.js?v=1.3.0"></script>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.1&amp;icon=official705"/>
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.1&amp;icon=official705"/>
+<link href="/tvair-ui-foundation.css?v=1.3.1" rel="stylesheet"/>
+<link href="/tvair-theme-contract.css?v=1.3.1" rel="stylesheet"/>
+<link href="/tvair-ui-modules.css?v=1.3.1" rel="stylesheet"/>
+<link href="/tvair-help.css?v=1.3.1" rel="stylesheet"/>
+<link href="/tvair-notification.css?v=1.3.1" rel="stylesheet"/>
+<script src="/tvair-theme.js?v=1.3.1"></script>
 </head>
 <body class="tvair-non-program-page tvair-page-width-wide tvair-help-page">
 <header class="help-window-bar" aria-label="ヘルプ見出し">
@@ -125,7 +125,7 @@
       <header class="help-section-head"><p class="help-kicker">自動検索予約</p><h1>自動検索予約と正規表現</h1><p>検索条件と正規表現の書き方を説明します。</p></header>
       <div class="help-group">
         <h2>検索対象</h2>
-        <article class="setting-card"><h3>キーワードと除外キーワード</h3><p>キーワードに一致した番組を候補にします。除外キーワードに一致した番組は対象外です。検索対象はタイトル・概要・詳細・出演者から選びます。初期状態はタイトルだけです。</p><p>正規表現OFFでは <code>;</code> がAND、<code>|</code> がORです。<code>()</code> で条件をまとめます。<code>語A;語B</code> は両方を含む条件です。<code>語A|語B</code> はどちらかを含む条件です。</p></article>
+        <article class="setting-card"><h3>キーワードと除外キーワード</h3><p>キーワードに一致した番組を候補にします。除外キーワードに一致した番組は対象外です。検索キーワードの検索対象はタイトル・概要・詳細・出演者から選びます。初期状態はタイトルだけです。除外キーワードは検索対象のチェックにかかわらず、この4項目すべてに適用します。</p><p>正規表現OFFでは <code>;</code> がAND、<code>|</code> がORです。<code>()</code> で条件をまとめます。<code>語A;語B</code> は両方を含む条件です。<code>語A|語B</code> はどちらかを含む条件です。</p></article>
         <article class="setting-card"><h3>正規表現を使用</h3><p>ONではキーワードと除外キーワードを.NETの正規表現で照合します。大文字と小文字は区別しません。半角・全角などの互換文字も正規化して照合します。</p><p>複数の検索項目は個別に照合します。1本の正規表現がタイトルと概要をまたいで一致することはありません。</p></article>
       </div>
       <div class="help-group">
@@ -208,8 +208,8 @@
   if(window.self !== window.top){ document.body.classList.add('in-modal'); }
 })();
 </script>
-<script src="/tvair-settings-host.js?v=1.3.0"></script>
-<script src="/tvair-notification.js?v=1.3.0"></script>
+<script src="/tvair-settings-host.js?v=1.3.1"></script>
+<script src="/tvair-notification.js?v=1.3.1"></script>
 </body>
 </html>
 

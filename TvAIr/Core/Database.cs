@@ -10,6 +10,7 @@ namespace TvAIr.Core;
 public sealed class Database
 {
     private readonly string dbPath;
+    private readonly string connectionString;
 
     public string DataDirectory { get; }
     public string DbPath => dbPath;
@@ -19,24 +20,33 @@ public sealed class Database
         Directory.CreateDirectory(dataDirectory);
         DataDirectory = dataDirectory;
         dbPath = Path.Combine(dataDirectory, "tvair.db");
+        // Each operation owns its SQLite native handle until the using scope ends.
+        // Do not lend a returned native handle to another concurrent operation.
+        connectionString = new SqliteConnectionStringBuilder
+        {
+            DataSource = dbPath,
+            Pooling = false,
+            ForeignKeys = true
+        }.ToString();
         Initialize();
     }
 
     /// <summary>接続を開いて返す。呼び出し元でusingすること。</summary>
-    public SqliteConnection Open()
-    {
-        var con = OpenConnection();
-        using var cmd = con.CreateCommand();
-        cmd.CommandText = "PRAGMA foreign_keys=ON;";
-        cmd.ExecuteNonQuery();
-        return con;
-    }
+    public SqliteConnection Open() => OpenConnection();
 
     private SqliteConnection OpenConnection()
     {
-        var con = new SqliteConnection($"Data Source={dbPath}");
-        con.Open();
-        return con;
+        var con = new SqliteConnection(connectionString);
+        try
+        {
+            con.Open();
+            return con;
+        }
+        catch
+        {
+            con.Dispose();
+            throw;
+        }
     }
 
     // ─── 初期化 ──────────────────────────────────────────────────
@@ -46,7 +56,7 @@ public sealed class Database
         using var con = OpenConnection();
         using (var pragma = con.CreateCommand())
         {
-            pragma.CommandText = "PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;";
+            pragma.CommandText = "PRAGMA journal_mode=WAL;";
             pragma.ExecuteNonQuery();
         }
         CreateTables(con);

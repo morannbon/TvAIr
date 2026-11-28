@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Management;
 using System.Security.Cryptography;
 using System.Text;
@@ -193,6 +193,10 @@ public sealed class RecordingFileCatalog
                     {
                         StopToken.ThrowIfCancellationRequested();
                         var m=JsonSerializer.Deserialize<RecordingFileManifest>(rows.GetString(0),Json)!;
+                        if (m.ReservationId.StartsWith("R",StringComparison.Ordinal)
+                            && int.TryParse(m.ReservationId.AsSpan(1),out var consumerReservationId)
+                            && ReservationStore.HasRecordingRuntimeConsumer(database,consumerReservationId,HostAlive(m.HostPid,m.HostStartTicks)))
+                        {cleanupReady=false;break;}
                         var finalizedForFile = getFinalizedForFile(m.ReservationId, m.OutputPath);
                         var orphanSettled = m.ReservationId.StartsWith("R",StringComparison.Ordinal)
                             && int.TryParse(m.ReservationId.AsSpan(1),out var reservationId)

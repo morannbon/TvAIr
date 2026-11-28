@@ -173,7 +173,7 @@ public sealed class KeywordRule
     /// <summary>検索キーワード。UseRegex=true なら正規表現、false なら ; | () を使う通常検索式。</summary>
     public string Pattern { get; set; } = "";
 
-    /// <summary>除外キーワード。UseRegex=true なら正規表現、false なら ; | () を使う通常検索式。</summary>
+    /// <summary>除外キーワード。検索対象チェックとは独立してタイトル・概要・詳細・出演者の全項目を照合。UseRegex=true なら正規表現、false なら ; | () を使う通常検索式。</summary>
     public string ExcludePattern { get; set; } = "";
 
     /// <summary>正規表現を使うか。false の場合は ; = AND, | = OR, () = グループ。</summary>
