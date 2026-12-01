@@ -58,8 +58,8 @@ $($spec.Name) v$($spec.Version) ($Platform)
 
 Visual Studioによるビルドは不要です。
 新規導入はZIPを展開してTvAIr.exeを起動してください。
-v1.3.0からはTvAIrを終了して今までのフォルダへ上書きしてください。既存の設定とデータは引き継がれます。
-v1.2.x以前からはクリーンインストールが必要です。READMEの「v1.3.1へのアップデート方法」に従ってください。
+v1.3.0・v1.3.1からはTvAIrを終了して今までのフォルダへ上書きしてください。既存の設定とデータは引き継がれます。
+v1.2.x以前からはクリーンインストールが必要です。READMEの「v1.3.2へのアップデート方法」に従ってください。
 動作環境と初回設定はREADMEを確認してください。
 詳しい導入方法と利用条件はREADMEを確認してください。
 "@ | Set-Content -LiteralPath (Join-Path $out 'INSTALL.txt') -Encoding utf8

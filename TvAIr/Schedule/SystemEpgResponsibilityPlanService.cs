@@ -6,30 +6,10 @@ using TvAIr.Channel;
 namespace TvAIr.Schedule;
 
 /// <summary>
-/// System EPGのうち、録画前EPG確認（PreRec）とDailyの「次責務」を決める計画正本。
-///
-/// INVARIANTS:
-/// - System EPGの計画・責務・Projection・ON/OFF組合せ・PreRec選択はこのサービスを正本とする。
-/// - Prepare は候補計算のみ、Publish は共通割当ルートによる子予約登録後の確定のみを行う。
-/// - Build は保存済み責務の参照専用であり、予約一覧やWakeからSQLiteの担当を書き換えない。
-/// - ①の所有者はSQLiteに確定して保持する。個の完了で他の未完了責務を詰め直さない。②は波単位で最大1件。
-/// - 仕様変更時はSystem EPG表示、PreRec実行、責務advance、Daily fallbackを同一契約として横断確認する。
-///
-/// CONTRACT:
-/// - 表示上のSystem EPG責務は録画用優先度ごとに最大1件。GR / BSCSは独立に評価する。
-/// - PriorityNameは「ユーザーに見せる責務優先度」であり、PreRec実行時の物理Tuner固定ではない。
-///   実PreRec workerは安全に使える本録画の割当Tunerを優先し、利用不可なら同一波の空き録画Tunerを選ぶ。
-/// - 各放送波の判定順は①→②→③。
-///   ①: 現在から3時間以内（または既に実行窓内）の通常PreRec候補を、各優先度の既存所有関係を維持しつつ空き枠へ割当する。
-///   ②: その放送波に①が一件も無い場合だけ、有効予約リストの先頭1件だけを暫定PreRec候補にする。
-///      ②はGR最大1件 / BSCS最大1件。先頭を飛ばして後続予約を拾わない。
-///   ③: Daily。①/②のPreRec取得枠が、その優先度のDaily開始までに完了できない場合はDailyへfallbackする。
-/// - ②対象が①の3時間窓へ入った時点では、その担当を維持して①へ昇格する。
-/// - 責務完了後は完了した個だけを前進させる。他の個が所有する未完了PreRecは維持し、
-///   Daily terminalはDailyを持っていた優先度群が同時に次責務へ進む。全体を一旦Dailyへ収束させる設計にはしない。
-/// - PreRec OFF / Daily ON時は全録画優先度をDaily表示fallbackとする。両方OFFならSystem EPG表示責務なし。
-/// - ④: Daily未配置なら①/②を再評価し、残る優先枠はDaily保留責務を持つ。保留は取得区間ではない。
-/// - Daily lifecycle / 実行計画 / 永続SystemDailyEpg行はEpgSchedulerの正本を維持する。
+/// ①は3時間以内の対象予約全件、②は①がない放送波の先頭一件。
+/// 共通割当ルートが子予約の登録後に担当を確定する。読み取りは担当を更新しない。
+/// ③④は①②を持たないチューナーへ割り当て、定時EPGの配置正本はEpgSchedulerを使う。
+/// 物理占有予定は実行時と同じ候補選択を使い、実行中は取得済みリースを優先する。
 /// </summary>
 public sealed class SystemEpgResponsibilityPlanService
 {
@@ -42,6 +22,11 @@ public sealed class SystemEpgResponsibilityPlanService
     private readonly ReservationStore _store;
     private readonly ReservationAllocationRouteService _allocationRoute;
     private readonly object _ownershipGate = new();
+    private DateTime? _lastCommittedEvaluationTime;
+    internal DateTime? LastCommittedEvaluationTime
+    {
+        get { lock (_ownershipGate) return _lastCommittedEvaluationTime; }
+    }
 
     // EpgScheduler alone plans/commits Daily. Responsibility selection consumes that same state.
     internal void UpdateDailyState(DailyEpgRunState state)
@@ -109,7 +94,7 @@ public sealed class SystemEpgResponsibilityPlanService
     // prepares a proposed ownership set and publishes it after its PreRec
     // reservation rows have converged.
     internal SystemEpgResponsibilityPlan Prepare(IReadOnlyList<Reservation> reservations, DateTime now)
-        => BuildCore(reservations, now, advanceOwnership: true);
+        => BuildCore(reservations, now, advanceOwnership: true) with { EvaluatedAt = now };
 
     internal bool Publish(SystemEpgResponsibilityPlan prepared)
     {
@@ -120,14 +105,14 @@ public sealed class SystemEpgResponsibilityPlanService
         {
             using var con = _db.Open();
             using var tx = con.BeginTransaction();
-            var prior = new Dictionary<string, (string Group, int ParentId)>(StringComparer.OrdinalIgnoreCase);
+            var prior = new Dictionary<int, (string Group, string Tuner, bool Feasible)>();
             using (var cmd = con.CreateCommand())
             {
                 cmd.Transaction = tx;
-                cmd.CommandText = "SELECT priority_name, group_name, parent_reservation_id FROM system_epg_priority_ownership";
+                cmd.CommandText = "SELECT priority_name, group_name, parent_reservation_id, is_feasible FROM system_epg_priority_ownership";
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
-                    prior[reader.GetString(0)] = (reader.GetString(1), reader.GetInt32(2));
+                    prior[reader.GetInt32(2)] = (reader.GetString(1), reader.GetString(0), reader.GetBoolean(3));
             }
             var owners = prepared.ProposedOwners;
             var changed = false;
@@ -139,8 +124,8 @@ public sealed class SystemEpgResponsibilityPlanService
                     continue;
                 using var cmd = con.CreateCommand();
                 cmd.Transaction = tx;
-                cmd.CommandText = "DELETE FROM system_epg_priority_ownership WHERE priority_name=$name";
-                cmd.Parameters.AddWithValue("$name", previous.Key);
+                cmd.CommandText = "DELETE FROM system_epg_priority_ownership WHERE parent_reservation_id=$parent";
+                cmd.Parameters.AddWithValue("$parent", previous.Key);
                 changed |= cmd.ExecuteNonQuery() != 0;
             }
             foreach (var current in owners)
@@ -149,13 +134,15 @@ public sealed class SystemEpgResponsibilityPlanService
                     continue;
                 using var cmd = con.CreateCommand();
                 cmd.Transaction = tx;
-                cmd.CommandText = "INSERT INTO system_epg_priority_ownership(priority_name,group_name,parent_reservation_id) VALUES ($name,$group,$parent)";
-                cmd.Parameters.AddWithValue("$name", current.Key);
+                cmd.CommandText = "INSERT INTO system_epg_priority_ownership(priority_name,group_name,parent_reservation_id,is_feasible) VALUES ($name,$group,$parent,$feasible)";
+                cmd.Parameters.AddWithValue("$name", current.Value.Tuner);
                 cmd.Parameters.AddWithValue("$group", current.Value.Group);
-                cmd.Parameters.AddWithValue("$parent", current.Value.ParentId);
+                cmd.Parameters.AddWithValue("$parent", current.Key);
+                cmd.Parameters.AddWithValue("$feasible", current.Value.Feasible);
                 changed |= cmd.ExecuteNonQuery() != 0;
             }
             tx.Commit();
+            _lastCommittedEvaluationTime = prepared.EvaluatedAt;
             return changed;
         }
     }
@@ -240,7 +227,7 @@ public sealed class SystemEpgResponsibilityPlanService
             .Where(r => !completedParents.Contains(r.Id))
             .Select(r =>
             {
-                var group = ResolveGroup(r, recordingTuners);
+                var group = NormalizeGroup(channelSnapshot.ResolveSchedulingGroup(r, recordingTuners));
                 var start = r.StartTime.AddMinutes(-preMin);
                 var end = start.Add(duration);
                 return new ParentWindow(
@@ -273,113 +260,66 @@ public sealed class SystemEpgResponsibilityPlanService
         var nearHorizon = now.AddHours(3);
         var selected = new List<SystemEpgPreRecordResponsibility>();
 
-        // SQLite is the single authoritative identity for logical owners. Only the
-        // writer may advance them. A reader filters persisted owners, but never
-        // allocates new parents or anticipates the writer's next decision.
-        Dictionary<string, (string Group, int ParentId)>? proposed = null;
+        Dictionary<int, (string Group, string Tuner, bool Feasible)>? proposed = null;
         lock (_ownershipGate)
         {
-            using var con = _db.Open();
-            var prior = new Dictionary<string, (string Group, int ParentId)>(StringComparer.OrdinalIgnoreCase);
+            var prior = new Dictionary<int, (string Group, string Tuner, bool Feasible)>();
+            using (var con = _db.Open())
             using (var cmd = con.CreateCommand())
             {
-                cmd.CommandText = "SELECT priority_name, group_name, parent_reservation_id FROM system_epg_priority_ownership";
+                cmd.CommandText = "SELECT priority_name, group_name, parent_reservation_id, is_feasible FROM system_epg_priority_ownership";
                 using var reader = cmd.ExecuteReader();
                 while (reader.Read())
-                    prior[reader.GetString(0)] = (reader.GetString(1), reader.GetInt32(2));
+                    prior[reader.GetInt32(2)] = (reader.GetString(1), reader.GetString(0), reader.GetBoolean(3));
             }
-            var owners = new Dictionary<string, (string Group, int ParentId)>(StringComparer.OrdinalIgnoreCase);
-
-            foreach (var group in recordingTuners.Select(t => NormalizeGroup(t.Group))
-                         .Where(g => !string.IsNullOrWhiteSpace(g))
-                         .Distinct(StringComparer.OrdinalIgnoreCase))
+            var owners = new Dictionary<int, (string Group, string Tuner, bool Feasible)>();
+            var slots = _allocationRoute.GetPreRecordTunerSlots();
+            var planned = new List<Reservation>();
+            var targets = candidates.GroupBy(x => x.Group, StringComparer.OrdinalIgnoreCase)
+                .SelectMany(g => {
+                    var near = g.Where(x => x.IsActiveIntent || x.Parent.StartTime <= nearHorizon).ToArray();
+                    return near.Length > 0 ? near : g.OrderBy(x => x.Parent.StartTime).ThenBy(x => x.Parent.Id).Take(1);
+                }).OrderByDescending(x => x.IsActiveIntent).ThenBy(x => x.Start).ThenBy(x => x.Parent.Id);
+            foreach (var candidate in targets)
             {
-                var groupPriorities = recordingTuners
-                    .Where(t => string.Equals(NormalizeGroup(t.Group), group, StringComparison.OrdinalIgnoreCase))
-                    .OrderBy(t => LogicalPriorityOrder(t.Name))
-                    .ThenBy(t => t.Name, StringComparer.OrdinalIgnoreCase)
-                    .ToList();
-                if (groupPriorities.Count == 0) continue;
-
-                // Preserve owners in other configured physical groups first.
-                // CATV can tune a GR/BSCS rebroadcast, but must not steal that
-                // parent's already-committed individual responsibility.
-                var reservedOutsideGroup = prior
-                    .Where(p => !string.Equals(p.Value.Group, group, StringComparison.OrdinalIgnoreCase))
-                    .Where(p => recordingTuners.Any(t =>
-                        string.Equals(t.Name, p.Key, StringComparison.OrdinalIgnoreCase)
-                        && string.Equals(NormalizeGroup(t.Group), p.Value.Group, StringComparison.OrdinalIgnoreCase)))
-                    .Select(p => p.Value.ParentId).ToHashSet();
-                var groupCandidates = candidates
-                    .Where(x => !owners.Values.Any(v => v.ParentId == x.Parent.Id))
-                    .Where(x => !reservedOutsideGroup.Contains(x.Parent.Id))
-                    .Where(x => groupPriorities.Any(t => channelSnapshot.CanTune(t, x.Parent)))
-                    .ToList();
-                var stage1 = groupCandidates
-                    .Where(x => x.IsActiveIntent || x.Parent.StartTime <= nearHorizon)
-                    .OrderByDescending(x => x.IsActiveIntent)
-                    .ThenBy(x => x.Parent.StartTime)
-                    .ThenBy(x => x.Parent.Id)
-                    .GroupBy(x => x.Parent.Id).Select(g => g.First()).ToList();
-                // ② is a single wave-wide responsibility; never one per idle tuner.
-                var target = stage1.Count > 0 ? stage1 : groupCandidates
-                    .OrderBy(x => x.Parent.StartTime)
-                    .ThenBy(x => x.Parent.Id)
-                    .Take(1).ToList();
-
-                // First preserve each owner's own still-eligible responsibility.
-                foreach (var tuner in groupPriorities)
+                if (daily?.IsRunning == true || !CanOwnPreRecordBeforeDaily(candidate, daily)) continue;
+                var child = reservations.FirstOrDefault(r => IsPreRecordRow(r)
+                    && r.SourceRuleId == candidate.Parent.Id
+                    && (r.Status is ReservationStatus.Scheduled or ReservationStatus.Recording)
+                    && (r.Status == ReservationStatus.Recording || r.EndTime > now));
+                if (!advanceOwnership && (child is null || !prior.ContainsKey(candidate.Parent.Id))) continue;
+                var active = child is null ? null : _allocationRoute.GetActivePreRecordTunerName(child.Id);
+                string tuner;
+                bool feasible;
+                if (!advanceOwnership)
                 {
-                    if (!prior.TryGetValue(tuner.Name, out var previous)
-                        || !string.Equals(previous.Group, group, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    var candidate = (advanceOwnership ? target : groupCandidates)
-                        .FirstOrDefault(x => x.Parent.Id == previous.ParentId);
-                    if (candidate is null || !channelSnapshot.CanTune(tuner, candidate.Parent)) continue;
-                    owners[tuner.Name] = (group, candidate.Parent.Id);
+                    tuner = active ?? prior[candidate.Parent.Id].Tuner;
+                    feasible = active is not null || prior[candidate.Parent.Id].Feasible;
                 }
-
-                // Advance only on an allocation-route commit. UI/Wake reads
-                // intentionally do not predict assignments for vacant priorities.
-                if (advanceOwnership)
+                else
                 {
-                    foreach (var candidate in target)
-                    {
-                        if (owners.Values.Any(v => v.ParentId == candidate.Parent.Id)) continue;
-                        var tuner = groupPriorities.FirstOrDefault(t => !owners.ContainsKey(t.Name)
-                            && channelSnapshot.CanTune(t, candidate.Parent));
-                        if (tuner is null) continue;
-                        owners[tuner.Name] = (group, candidate.Parent.Id);
-                    }
+                    var safe = PreRecordTunerSelection.Candidates(candidate.Parent, candidate.Start,
+                        new[] { candidate.End, candidate.Parent.StartTime.AddSeconds(-_ini.PreStartMarginSeconds - PreRecordTunerSelection.StopBeforeRecordingDueSeconds) }.Min(), now,
+                        slots, reservations.Where(r => r.Source != ReservationSource.Epg).Concat(planned).ToArray(),
+                        _ini.PreStartMarginSeconds, _ini.PostEndMarginSeconds,
+                        slot => ChannelServiceAccessSnapshot.SupportsGroup(slot.Group, candidate.Group)
+                            && recordingTuners.Any(t => t.Name.Equals(slot.Name, StringComparison.OrdinalIgnoreCase)
+                                && channelSnapshot.CanTune(t, candidate.Parent))).FirstOrDefault();
+                    // A responsibility remains pending when no physical slot is currently feasible.
+                    // It must not claim another tuner's Daily responsibility or disappear.
+                    tuner = active ?? safe?.Slot.Name ?? candidate.Parent.TunerName ?? "";
+                    feasible = active is not null || safe is not null;
                 }
-
-                // While the synchronized Daily run is active, logical PreRec owners
-                // remain recorded but do not supersede any of the six ③ responsibilities.
-                if (daily?.IsRunning == true) continue;
-                foreach (var tuner in groupPriorities)
-                {
-                    if (!owners.TryGetValue(tuner.Name, out var owner)) continue;
-                    var candidate = groupCandidates.First(x => x.Parent.Id == owner.ParentId);
-                    // A read-only consumer may expose ①/② only when an actual
-                    // persisted child is visible in the same reservation snapshot.
-                    // When Daily ends before its PreRec refresh commits, the
-                    // priority remains on the real Daily fallback rather than
-                    // a synthetic/missing PreRec. Prepare can select a candidate
-                    // without a child because the route creates it before Publish.
-                    if (!advanceOwnership && !reservations.Any(r => IsPreRecordRow(r)
-                        && r.SourceRuleId == owner.ParentId
-                        && (r.Status is ReservationStatus.Scheduled or ReservationStatus.Recording)
-                        && (r.Status == ReservationStatus.Recording || r.EndTime > now)))
-                        continue;
-                    if (!CanOwnPreRecordBeforeDaily(candidate, daily))
-                        continue;
-                    selected.Add(new SystemEpgPreRecordResponsibility(
-                        candidate.Parent.Id, candidate.Group, candidate.Start, candidate.End, tuner.Name));
-                }
+                if (string.IsNullOrWhiteSpace(tuner) || !recordingTuners.Any(t =>
+                    t.Name.Equals(tuner, StringComparison.OrdinalIgnoreCase) && channelSnapshot.CanTune(t, candidate.Parent))) continue;
+                owners[candidate.Parent.Id] = (candidate.Group, tuner, feasible);
+                selected.Add(new(candidate.Parent.Id, candidate.Group, candidate.Start, candidate.End, tuner) { HasPhysicalPlan = feasible });
+                if (feasible) planned.Add(new Reservation { Id = -candidate.Parent.Id, Source=ReservationSource.Epg,
+                    Intent=ReservationIntent.SystemPreRecordEpg, SourceRuleId=candidate.Parent.Id,
+                    TunerName=tuner, StartTime=candidate.Start, EndTime=candidate.End,
+                    Status=ReservationStatus.Scheduled, IsEnabled=true });
             }
-
-            if (advanceOwnership)
-                proposed = owners;
+            if (advanceOwnership) proposed = owners;
         }
 
         var preRecordPriorityNames = selected
@@ -404,7 +344,7 @@ public sealed class SystemEpgResponsibilityPlanService
             dailyFallbackTuners, daily)
         {
             IsPrepared = advanceOwnership,
-            ProposedOwners = proposed ?? new Dictionary<string, (string Group, int ParentId)>(StringComparer.OrdinalIgnoreCase)
+            ProposedOwners = proposed ?? new Dictionary<int, (string Group, string Tuner, bool Feasible)>()
         };
     }
 
@@ -485,9 +425,6 @@ public sealed class SystemEpgResponsibilityPlanService
     private static bool IsDailyEpgRow(Reservation r)
         => ReservationIntentContract.IsDailyEpg(r);
 
-    private string ResolveGroup(Reservation reservation, IReadOnlyList<TunerProfile> recordingTuners)
-        => NormalizeGroup(_serviceAccess.Capture().ResolveSchedulingGroup(reservation, recordingTuners));
-
     private static int LogicalPriorityOrder(string? tunerName)
     {
         var raw = (tunerName ?? string.Empty).Trim();
@@ -525,8 +462,9 @@ public sealed record SystemEpgResponsibilityPlan(
     SystemEpgDailyResponsibility? Daily = null)
 {
     internal bool IsPrepared { get; init; }
-    internal IReadOnlyDictionary<string, (string Group, int ParentId)> ProposedOwners { get; init; }
-        = new Dictionary<string, (string Group, int ParentId)>(StringComparer.OrdinalIgnoreCase);
+    internal DateTime EvaluatedAt { get; init; }
+    internal IReadOnlyDictionary<int, (string Group, string Tuner, bool Feasible)> ProposedOwners { get; init; }
+        = new Dictionary<int, (string Group, string Tuner, bool Feasible)>();
 
     public IReadOnlySet<int> ParentIds
         => PreRecordResponsibilities.Select(x => x.ParentReservationId).ToHashSet();
@@ -540,7 +478,10 @@ public sealed record SystemEpgPreRecordResponsibility(
     string Group,
     DateTime Start,
     DateTime End,
-    string PriorityName);
+    string PriorityName)
+{
+    public bool HasPhysicalPlan { get; init; } = true;
+}
 
 /// <summary>Read-only projection of EpgScheduler's committed Daily plan; pending is never an execution interval.</summary>
 public sealed record SystemEpgDailyResponsibility(

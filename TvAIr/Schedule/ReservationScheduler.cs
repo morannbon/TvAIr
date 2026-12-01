@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Collections.Concurrent;
 using System.Management;
 using System.Text.Json;
@@ -99,7 +99,7 @@ private readonly ReservationStore _store;
     private readonly ConcurrentDictionary<int, RecordingStartOwnerEntry> _recordingStartInProgress = new();
     private readonly ScheduledChainEditAdmission _chainEditAdmission;
     private int _chainRuntimeProtectionReady;
-    private readonly ConcurrentDictionary<int, byte> _activePreRecordEpgEntries = new();
+    private readonly ConcurrentDictionary<int, TunerLease> _activePreRecordEpgEntries = new();
     private readonly PreRecordTimeConfirmation _preRecordConfirmations = new();
     // PRE_REC_TIME_FOLLOW_EVIDENCE_INVARIANT:
     // PreRecで実際に観測した同一EventIdentityの時刻は、録画開始後に古いProgramGuide投影で巻き戻してはならない。
@@ -193,7 +193,7 @@ private readonly ReservationStore _store;
     private const int RecordingDueMonitorIntervalMs = 500;
     // 録画前EPG確認は設定された5/10/15/20分をAdmission horizonとして使う。
     // その時間を使い切る権利ではない。本録画dueと他録画占有から逆算したhard deadlineを必ず優先する。
-    private const int PreRecordEpgStopBeforeRecordingDueSeconds = 30;
+    private const int PreRecordEpgStopBeforeRecordingDueSeconds = PreRecordTunerSelection.StopBeforeRecordingDueSeconds;
     private const int PreRecordEpgMinimumProbeSeconds = 8;
     private const int RecordingLaunchWaitForFreeTunerMs = 5000;
     // release_contract: 本番録画の直前と録画開始競合時は、同一放送波のEPG新規起動を共通ゲートで止める。
@@ -2614,6 +2614,9 @@ private readonly ReservationStore _store;
     private static bool IsPreRecordEpgEntry(Reservation r)
         => r.SourceRuleId.HasValue && ReservationIntentContract.IsPreRecordEpg(r);
 
+    internal string? GetActivePreRecordTunerName(int id)
+        => _activePreRecordEpgEntries.TryGetValue(id, out var lease) ? lease.Name : null;
+
     internal IReadOnlySet<int> GetActivePreRecordParentIds()
         => _activePreRecordEpgEntries.Keys.Select(id => _store.GetById(id))
             .Where(r => r?.SourceRuleId is not null).Select(r => r!.SourceRuleId!.Value).ToHashSet();
@@ -2668,7 +2671,7 @@ private readonly ReservationStore _store;
 
             var plan = originalPlan with { RuntimeTunerName = runtimeLease.Name, RuntimeLease = runtimeLease };
             selectedTuners.Add(runtimeLease.Name);
-            if (!_activePreRecordEpgEntries.TryAdd(plan.Epg.Id, 0))
+            if (!_activePreRecordEpgEntries.TryAdd(plan.Epg.Id, runtimeLease))
             {
                 try { runtimeLease.Dispose(); } catch { }
                 continue;
@@ -3028,37 +3031,14 @@ private readonly ReservationStore _store;
     {
         var normalizedGroup = NormalizePreRecordAdmissionGroup(group);
         var now = DateTime.Now;
-        var futureAssigned = _store.GetByStatus(ReservationStatus.Scheduled)
-            .Where(r => r.Source != ReservationSource.Epg
-                && r.IsEnabled
-                && !r.IsConflicted
-                && !string.IsNullOrWhiteSpace(r.TunerName))
-            .ToList();
-
         var channelSnapshot = _serviceAccess.Capture();
-        var candidates = _tunerPool.GetStatus()
-            .Where(slot => ChannelServiceAccessSnapshot.SupportsGroup(slot.Group, normalizedGroup)
-                && !string.Equals(IniSettingsService.NormalizeTunerRole(slot.Role), "Viewing", StringComparison.OrdinalIgnoreCase)
-                && slot.UsageKind == TunerUsageKind.Free
+        var reservations = _store.GetAll();
+        var occupancy = _allocationRoute?.GetPreRecordOccupancySnapshot(reservations, now) ?? reservations;
+        var candidates = PreRecordTunerSelection.Candidates(parent, now, probeEnd, now,
+            _tunerPool.GetStatus(), occupancy, _ini.PreStartMarginSeconds, _ini.PostEndMarginSeconds,
+            slot => ChannelServiceAccessSnapshot.SupportsGroup(slot.Group, normalizedGroup)
                 && _tunerProfiles.Any(t => string.Equals(t.Name, slot.Name, StringComparison.OrdinalIgnoreCase)
-                    && channelSnapshot.CanTune(t, parent))
-                && (excludedTuners is null || !excludedTuners.Contains(slot.Name)))
-            .Select(slot =>
-            {
-                var nextDue = futureAssigned
-                    .Where(r => string.Equals(r.TunerName, slot.Name, StringComparison.OrdinalIgnoreCase))
-                    .Select(r => r.StartTime.AddSeconds(-_ini.PreStartMarginSeconds))
-                    .Where(due => due > now)
-                    .DefaultIfEmpty(DateTime.MaxValue)
-                    .Min();
-                return new { Slot = slot, NextDue = nextDue };
-            })
-            .Where(x => x.NextDue >= probeEnd)
-            .OrderByDescending(x => string.Equals(x.Slot.Name, parent.TunerName, StringComparison.OrdinalIgnoreCase))
-            .ThenByDescending(x => x.NextDue)
-            .ThenBy(x => x.Slot.SlotIndex)
-            .ToList();
-
+                    && channelSnapshot.CanTune(t, parent)), excludedTuners);
         TunerLease? claimed = null;
         foreach (var candidate in candidates)
         {

@@ -1,4 +1,4 @@
-﻿using TvAIr.Channel;
+using TvAIr.Channel;
 using TvAIr.Core;
 using TvAIr.Epg;
 using TvAIr.Epg.Projection;
@@ -11,11 +11,8 @@ public sealed class ReservationPresentationService
     private readonly ReservationStore _store;
     private readonly IniSettingsService _ini;
     private readonly IReadOnlyList<TunerProfile> _tunerProfiles;
-    private readonly TunerPool _tunerPool;
     private readonly LogRepository _log;
-    private readonly ChannelFileLoader _channelLoader;
     private readonly ChannelServiceAccessPolicy _serviceAccess;
-    private readonly ReservationAllocationRouteService _allocationRoute;
     private readonly IProgramEventSource _programEvents;
     private readonly ReservationProjectionMetadataStore _projectionMetadata;
     private readonly SystemEpgResponsibilityPlanService _systemEpgResponsibilityPlan;
@@ -24,11 +21,8 @@ public sealed class ReservationPresentationService
         ReservationStore store,
         IniSettingsService ini,
         IReadOnlyList<TunerProfile> tunerProfiles,
-        TunerPool tunerPool,
         LogRepository log,
-        ChannelFileLoader channelLoader,
         ChannelServiceAccessPolicy serviceAccess,
-        ReservationAllocationRouteService allocationRoute,
         IProgramEventSource programEvents,
         ReservationProjectionMetadataStore projectionMetadata,
         SystemEpgResponsibilityPlanService systemEpgResponsibilityPlan)
@@ -36,11 +30,8 @@ public sealed class ReservationPresentationService
         _store = store;
         _ini = ini;
         _tunerProfiles = tunerProfiles;
-        _tunerPool = tunerPool;
         _log = log;
-        _channelLoader = channelLoader;
         _serviceAccess = serviceAccess;
-        _allocationRoute = allocationRoute;
         _programEvents = programEvents;
         _projectionMetadata = projectionMetadata;
         _systemEpgResponsibilityPlan = systemEpgResponsibilityPlan;
@@ -140,7 +131,7 @@ public sealed class ReservationPresentationService
         if (preRecordEnabled)
         {
             // ①/②は確定した論理担当を読む。③は定時EPG正本に従う。
-            // PriorityNameは個別責務の担当名であり、物理PreRec Tunerではない。
+            // PriorityNameは共通の候補選択による占有予定。実行中は取得済みリースを使う。
             foreach (var row in activeSystemRows
                          .Where(IsPreRecordEpgRow)
                          .Where(r => r.SourceRuleId.HasValue && selectedByParent.ContainsKey(r.SourceRuleId.Value)))
@@ -182,7 +173,8 @@ public sealed class ReservationPresentationService
         // ②は放送波単位、③は同期Daily、④は明示的な保留として扱う。
         var dailyFallbackTuners = plan.DailyFallbackTuners;
         var ownerByTuner = plan.PreRecordResponsibilities
-            .ToDictionary(x => x.PriorityName, StringComparer.OrdinalIgnoreCase);
+            .GroupBy(x => x.PriorityName, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(g => g.Key, g => g.ToArray(), StringComparer.OrdinalIgnoreCase);
         var orderedTuners = recordingTuners.ToList();
         foreach (var tuner in recordingTuners)
         {
@@ -190,19 +182,18 @@ public sealed class ReservationPresentationService
             var priorityIndex = orderedTuners.FindIndex(t =>
                 string.Equals(t.Name, tuner.Name, StringComparison.OrdinalIgnoreCase));
 
-            if (preRecordEnabled && ownerByTuner.TryGetValue(tuner.Name, out var owner))
+            if (preRecordEnabled && ownerByTuner.TryGetValue(tuner.Name, out var owners))
             {
-                if (preRecordRowsByTuner.TryGetValue(tuner.Name, out var preRecordRows))
-                    next = preRecordRows
-                        .OrderBy(r => r.Status == ReservationStatus.Recording ? 0 : 1)
-                        .ThenBy(r => r.StartTime).ThenBy(r => r.Id).FirstOrDefault();
-
-                // A logical owner without a persisted executable child is a
-                // registration inconsistency, not a valid synthetic reservation.
-                // Never conceal a missing PreRec by fabricating a Scheduled row.
-                if (next is null)
-                    throw new InvalidOperationException(
+                foreach (var owner in owners)
+                {
+                    var row = preRecordRowsByTuner.GetValueOrDefault(tuner.Name)?.FirstOrDefault(r =>
+                        r.SourceRuleId == owner.ParentReservationId);
+                    if (row is null) throw new InvalidOperationException(
                         $"PreRec child missing for committed priority {tuner.Name}; parent={owner.ParentReservationId}.");
+                    visibleRows.Add(row);
+                    priorityNames[row.Id] = owner.HasPhysicalPlan ? tuner.Name : "";
+                }
+                continue;
             }
 
             if (next is null && dailyEnabled && dailyFallbackTuners.Contains(tuner.Name))
@@ -242,6 +233,7 @@ public sealed class ReservationPresentationService
             priorityNames[next.Id] = tuner.Name;
         }
 
+        // All committed PreRec windows are visible; Daily is their per-tuner complement.
         return new SystemEpgVisibleProjection(recordingTuners, visibleRows, priorityNames, pendingDailyIds);
     }
 
@@ -296,6 +288,29 @@ public sealed class ReservationPresentationService
         var items = new List<ReservationPresentationItem>(reservations.Count);
         var serviceAccessSnapshot = _serviceAccess.Capture();
         var recordingTuners = GetRecordingTuners();
+        // Resolve the immutable guide generation and channel catalogue once per API request.
+        // Per-row GetByEventKey scans ExternalEpg and per-row GetDisplayTargets reloads
+        // the service catalogue; neither may be repeated for each display field.
+        var eventKeys = new HashSet<(ushort, ushort, ushort, ushort)>();
+        // One request owns one metadata snapshot, including reservations with no metadata.
+        var metadataByReservation = _projectionMetadata.GetByReservationIds(reservations.Select(r => r.Id));
+        foreach (var reservation in reservations)
+        {
+            metadataByReservation.TryGetValue(reservation.Id, out var metadata);
+            var key = metadata is not null && metadata.OverlayEventId != 0
+                ? (metadata.OverlayNetworkId, metadata.OverlayTransportStreamId,
+                    metadata.OverlayServiceId, metadata.OverlayEventId)
+                : (reservation.NetworkId, reservation.TransportStreamId,
+                    reservation.ServiceId, reservation.EventId);
+            if (key.Item4 != 0) eventKeys.Add(key);
+        }
+        var projectedEvents = eventKeys.Count == 0
+            ? new Dictionary<(ushort, ushort, ushort, ushort), ProjectedProgramEvent[]>()
+            : _programEvents.GetAll()
+                .Where(e => eventKeys.Contains((e.NetworkId, e.TransportStreamId, e.ServiceId, e.EventId)))
+                .GroupBy(e => (e.NetworkId, e.TransportStreamId, e.ServiceId, e.EventId))
+                .ToDictionary(g => g.Key, g => g.ToArray());
+        var displayTargets = serviceAccessSnapshot.DisplayTargets;
 
         foreach (var r in reservations)
         {
@@ -315,11 +330,30 @@ public sealed class ReservationPresentationService
                 var priorityName = priorityOverrides is not null && priorityOverrides.TryGetValue(r.Id, out var projectedPriority)
                     ? projectedPriority
                     : ResolvePresentationPriorityName(r, recordingTuners);
-                var title = ResolveReservationTitle(r);
+                ProjectedProgramEvent? projectedEvent = null;
+                try
+                {
+                    metadataByReservation.TryGetValue(r.Id, out var metadata);
+                    var key = metadata is not null && metadata.OverlayEventId != 0
+                        ? (metadata.OverlayNetworkId, metadata.OverlayTransportStreamId,
+                            metadata.OverlayServiceId, metadata.OverlayEventId)
+                        : (r.NetworkId, r.TransportStreamId, r.ServiceId, r.EventId);
+                    if (key.Item4 != 0 && projectedEvents.TryGetValue(key, out var matches))
+                        projectedEvent = matches.FirstOrDefault(e => e.Start == r.StartTime) ?? matches[0];
+                    // Preserve the existing overlay-identity fallback when the projected
+                    // identity is not in the current immutable guide generation.
+                    if (projectedEvent is null && key.Item4 != 0)
+                        projectedEvent = ResolveProjectedEvent(r, metadata);
+                }
+                catch (Exception ex)
+                {
+                    _log.Add("ReservationAPI", "ResolveProjectedEvent", $"予約ID={r.Id} 番組情報解決失敗: {ex.Message}");
+                }
+                var title = ResolveReservationTitle(r, projectedEvent);
                 if (IsPreRecordEpgRow(r) && !string.IsNullOrWhiteSpace(priorityName))
                     title = $"EPG確認（{priorityName}）";
-                var resolvedServiceName = ResolveServiceName(r);
-                var genreCodes = ResolveGenreCodes(r);
+                var resolvedServiceName = ResolveServiceName(r, projectedEvent, displayTargets);
+                var genreCodes = projectedEvent?.GenreCodes ?? string.Empty;
                 var origin = ReservationOriginClassifier.Classify(r);
 
                 items.Add(new ReservationPresentationItem
@@ -385,7 +419,11 @@ public sealed class ReservationPresentationService
 
     private static string ResolvePresentationPriorityName(Reservation reservation, IReadOnlyList<TunerProfile> tuners)
     {
-        var physicalName = ResolvePresentationTunerName(reservation);
+        return ResolvePhysicalPriorityName(ResolvePresentationTunerName(reservation), tuners);
+    }
+
+    private static string ResolvePhysicalPriorityName(string physicalName, IReadOnlyList<TunerProfile> tuners)
+    {
         var profile = tuners.FirstOrDefault(t => string.Equals(t.Name, physicalName, StringComparison.OrdinalIgnoreCase));
         if (profile is null) return physicalName;
         var peers = tuners.Where(t => TunerDisplayName.NormalizeGroup(t.Group) == TunerDisplayName.NormalizeGroup(profile.Group)).ToList();
@@ -411,23 +449,8 @@ public sealed class ReservationPresentationService
         return string.Empty;
     }
 
-    private string ResolveGenreCodes(Reservation reservation)
+    private ProjectedProgramEvent? ResolveProjectedEvent(Reservation reservation, ReservationProjectionMetadata? metadata)
     {
-        try
-        {
-            var ev = ResolveProjectedEvent(reservation);
-            return ev?.GenreCodes ?? string.Empty;
-        }
-        catch (Exception ex)
-        {
-            _log.Add("ReservationAPI", "ResolveGenreCodes", $"予約ID={reservation.Id} genre解決失敗: {ex.Message}");
-            return string.Empty;
-        }
-    }
-
-    private ProjectedProgramEvent? ResolveProjectedEvent(Reservation reservation)
-    {
-        var metadata = _projectionMetadata.Get(reservation.Id);
         if (metadata is not null && metadata.OverlayEventId != 0)
         {
             var byProjectionIdentity = _programEvents.GetByEventKey(
@@ -483,7 +506,7 @@ public sealed class ReservationPresentationService
     }
 
 
-    private string ResolveReservationTitle(Reservation r)
+    private static string ResolveReservationTitle(Reservation r, ProjectedProgramEvent? projectedEvent)
     {
         var title = NormalizeTitle(r.Title);
         if (!string.IsNullOrWhiteSpace(title)) return title;
@@ -493,7 +516,7 @@ public sealed class ReservationPresentationService
         {
             try
             {
-                var ev = ResolveProjectedEvent(r);
+                var ev = projectedEvent;
                 if (ev is not null)
                 {
                     var projected = NormalizeTitle(ev.Title);
@@ -532,7 +555,7 @@ public sealed class ReservationPresentationService
         return value;
     }
 
-    private string ResolveServiceName(Reservation reservation)
+    private string ResolveServiceName(Reservation reservation, ProjectedProgramEvent? projectedEvent, IReadOnlyList<ChannelTarget> displayTargets)
     {
         var stored = reservation.ServiceName?.Trim() ?? string.Empty;
 
@@ -544,9 +567,9 @@ public sealed class ReservationPresentationService
         // service on the same transport.
         try
         {
-            var projectedServiceName = ResolveProjectedEvent(reservation)?.ServiceName;
+            var projectedServiceName = projectedEvent?.ServiceName;
             return ServiceIdentityContract.ResolveReservationServiceName(
-                _channelLoader.GetDisplayTargets(),
+                displayTargets,
                 reservation.NetworkId,
                 reservation.TransportStreamId,
                 reservation.ServiceId,

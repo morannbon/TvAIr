@@ -48,10 +48,42 @@ public sealed class ReservationProjectionMetadataStore
 
     internal bool UsesDatabase(Database owner) => ReferenceEquals(db, owner);
 
+    public IReadOnlyDictionary<int, ReservationProjectionMetadata> GetByReservationIds(IEnumerable<int> reservationIds)
+    {
+        var ids = reservationIds.Distinct().ToArray();
+        var result = new Dictionary<int, ReservationProjectionMetadata>();
+        if (ids.Length == 0) return result;
+
+        using var con = db.Open();
+        using var tx = con.BeginTransaction(deferred: true);
+        foreach (var batch in ids.Chunk(900))
+        {
+            using var cmd = con.CreateCommand();
+            cmd.Transaction = tx;
+            var names = batch.Select((id, index) => "$id" + index).ToArray();
+            cmd.CommandText = SelectMetadata + " WHERE reservation_id IN (" + string.Join(",", names) + ");";
+            for (var i = 0; i < batch.Length; i++) cmd.Parameters.AddWithValue(names[i], batch[i]);
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                var metadata = Read(reader);
+                result.Add(metadata.ReservationId, metadata);
+            }
+        }
+        tx.Commit();
+        return result;
+    }
+
     internal static ReservationProjectionMetadata? Get(SqliteConnection con, SqliteTransaction? tx, int reservationId)
     {
         using var cmd = con.CreateCommand(); cmd.Transaction = tx;
-        cmd.CommandText = """
+        cmd.CommandText = SelectMetadata + " WHERE reservation_id = $reservationId;";
+        cmd.Parameters.AddWithValue("$reservationId", reservationId);
+        using var reader = cmd.ExecuteReader();
+        return reader.Read() ? Read(reader) : null;
+    }
+
+    private const string SelectMetadata = """
             SELECT reservation_id,
                    projection_state,
                    projection_source_kind,
@@ -74,12 +106,7 @@ public sealed class ReservationProjectionMetadataStore
                    created_at,
                    updated_at
             FROM reservation_projection_metadata
-            WHERE reservation_id = $reservationId;
             """;
-        cmd.Parameters.AddWithValue("$reservationId", reservationId);
-        using var reader = cmd.ExecuteReader();
-        return reader.Read() ? Read(reader) : null;
-    }
 
 
     public IReadOnlyList<ReservationProjectionMetadata> GetPendingPromotionCandidates()

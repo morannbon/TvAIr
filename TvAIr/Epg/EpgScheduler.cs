@@ -1,4 +1,4 @@
-using TvAIr.Epg.Projection;
+﻿using TvAIr.Epg.Projection;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Win32;
 using TvAIr.Channel;
@@ -1699,7 +1699,9 @@ public sealed class EpgScheduler : BackgroundService
                 $"result=FAILED error={ex.GetType().Name}:{ex.Message} action=retry_by_next_regular_route rule=startup_wake_single_owner_contract");
         }
 
-        var lastConfirmedPreRecordBoundaryCheck = DateTime.Now;
+        // Only a published PreRec plan can acknowledge a responsibility boundary.
+        var lastConfirmedPreRecordBoundaryCheck = systemEpgResponsibilityPlan.LastCommittedEvaluationTime
+            ?? broadcastTimeReference.GetEffectivePreRecordNow(DateTime.Now, out _);
         nextPreRecordResponsibilityBoundary = systemEpgResponsibilityPlan.ResolveNextStage1Boundary(
             reservationStore.GetAll(), lastConfirmedPreRecordBoundaryCheck);
 
@@ -1717,7 +1719,8 @@ public sealed class EpgScheduler : BackgroundService
             // including thresholds passed while allocation and projection were
             // running. Never discard a boundary just because the clock advanced.
             var crossed = systemEpgResponsibilityPlan.ResolveCrossedStage1Boundary(
-                reservationStore.GetAll(), lastConfirmedPreRecordBoundaryCheck, now);
+                reservationStore.GetAll(), lastConfirmedPreRecordBoundaryCheck,
+                broadcastTimeReference.GetEffectivePreRecordNow(now, out _));
             if (crossed.HasValue)
             {
                 try
@@ -1735,7 +1738,8 @@ public sealed class EpgScheduler : BackgroundService
                         throw new InvalidOperationException("PreRec responsibility boundary is not committed.");
                     log.Add("EPG_SCHEDULER", "ResponsibilityBoundary",
                         $"result=REEVALUATED boundary={crossed.Value:yyyy-MM-dd HH:mm:ss} reason=stage2_entered_stage1_window scope=affected_wave_projection rule=system_epg_priority_sequential_search_contract");
-                    lastConfirmedPreRecordBoundaryCheck = DateTime.Now;
+                    lastConfirmedPreRecordBoundaryCheck = systemEpgResponsibilityPlan.LastCommittedEvaluationTime
+                        ?? lastConfirmedPreRecordBoundaryCheck;
                 }
                 catch (Exception ex)
                 {
@@ -1745,10 +1749,6 @@ public sealed class EpgScheduler : BackgroundService
                     nextPreRecordResponsibilityBoundary = crossed;
                 }
                 now = DateTime.Now;
-            }
-            else
-            {
-                lastConfirmedPreRecordBoundaryCheck = now;
             }
 
             // live runがFinalizingまで進んだ後にEnsureTomorrowだけが失敗した場合も、
@@ -1858,17 +1858,21 @@ public sealed class EpgScheduler : BackgroundService
             }
 
             var waitNow = DateTime.Now;
-            nextPreRecordResponsibilityBoundary = systemEpgResponsibilityPlan.ResolveNextStage1Boundary(reservationStore.GetAll(), waitNow);
+            var preRecordWaitNow = broadcastTimeReference.GetEffectivePreRecordNow(waitNow, out _);
+            nextPreRecordResponsibilityBoundary = systemEpgResponsibilityPlan.ResolveNextStage1Boundary(reservationStore.GetAll(), preRecordWaitNow);
             var nextEvaluation = ComputeNextDailyEvaluationTime(waitNow, cfg);
             // Failed boundaries are intentionally not acknowledged. Retry with a
             // bounded delay without busy-spinning or losing the original boundary.
             var pendingCrossing = systemEpgResponsibilityPlan.ResolveCrossedStage1Boundary(
-                reservationStore.GetAll(), lastConfirmedPreRecordBoundaryCheck, waitNow);
+                reservationStore.GetAll(), lastConfirmedPreRecordBoundaryCheck, preRecordWaitNow);
             if (pendingCrossing.HasValue && waitNow.AddSeconds(5) < nextEvaluation)
                 nextEvaluation = waitNow.AddSeconds(5);
-            if (nextPreRecordResponsibilityBoundary.HasValue
-                && nextPreRecordResponsibilityBoundary.Value < nextEvaluation)
-                nextEvaluation = nextPreRecordResponsibilityBoundary.Value;
+            if (nextPreRecordResponsibilityBoundary is { } preRecordBoundary)
+            {
+                // Convert only the PreRec deadline; Daily and Wake retain system time.
+                var systemDeadline = waitNow + (preRecordBoundary - preRecordWaitNow);
+                if (systemDeadline < nextEvaluation) nextEvaluation = systemDeadline;
+            }
             var delay = nextEvaluation <= waitNow
                 ? TimeSpan.Zero
                 : nextEvaluation - waitNow;
@@ -2812,18 +2816,18 @@ public sealed class EpgScheduler : BackgroundService
 
         // PreRecの必要性そのものを定時EPG結果で代替しない。
         // System責務はGR/BSCSを独立に評価する。
-        // 1) 3時間以内の①を既存の個別担当を保持して配置し、空き枠のみ次の候補へ進める。
+        // 1) 3時間以内の①は対象予約すべてを保持し、同じTunerの複数予約も個別に登録する。
         // 2) 1)がその放送波で一件も無い場合だけ、その放送波の予約リスト先頭1件だけを②候補とする。
         //    同時刻に別チャンネル予約があっても放送波ごとに最大1件で、先頭以外を拾わない。
         // 3) ①/②の取得枠が、その表示優先度の③Daily開始までに完了できない場合は③へfallbackする。
-        // 4) PriorityNameは表示責務の順次サーチ優先度であり、実PreRec workerの物理Tuner固定ではない。
+        // 4) 占有予定は実行時と共通の候補選択で決める。取得済みリースがあれば実担当を優先する。
 
         // SYSTEM_EPG_RESPONSIBILITY_PLAN_SINGLE_SOURCE_INVARIANT:
         // 各録画Tunerの次System EPG責務はSystemEpgResponsibilityPlanServiceだけを正本とする。
-        // SchedulerはPlanが選んだPreRec子を登録・照合してから、論理担当をPublishする。
+        // SchedulerはPlanが選んだPreRec子を登録・照合してから、担当をPublishする。
         // Daily lifecycle / 実行計画は独立正本を維持し、
         // 予約一覧側はPlanのDaily fallback判定を再ソートせずそのまま投影する。
-        // PriorityNameは表示上の順次サーチ優先度。物理PreRec Tunerは従来どおり実行時選択で固定しない。
+        // 実行時の占有変化は取得済みリースを通して同じ責務計画へ反映する。
         var responsibilityPlan = systemEpgResponsibilityPlan.Prepare(reservationStore.GetAll(), now);
         var selectedParentIdsSet = responsibilityPlan.ParentIds;
         var responsibilityByParent = responsibilityPlan.PreRecordResponsibilities

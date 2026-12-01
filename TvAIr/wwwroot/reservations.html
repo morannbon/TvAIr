@@ -5,26 +5,26 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width,initial-scale=1" name="viewport"/>
 <title>予約リスト — TvAIr</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.1&amp;icon=official705"/>
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.1&amp;icon=official705"/>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.2&amp;icon=official713"/>
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.2&amp;icon=official713"/>
 
-<link href="/tvair-ui-foundation.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-theme-contract.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-ui-modules.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-list-module.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-reservations.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-user-log.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-notification.css?v=1.3.1" rel="stylesheet"/>
-<link href="/tvair-settings-host.css?v=1.3.1" rel="stylesheet"/>
+<link href="/tvair-ui-foundation.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-theme-contract.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-ui-modules.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-list-module.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-reservations.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-user-log.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-notification.css?v=1.3.2" rel="stylesheet"/>
+<link href="/tvair-settings-host.css?v=1.3.2" rel="stylesheet"/>
 
-<script src="/tvair-theme.js?v=1.3.1"></script>
-<script src="/tvair-page-view-state.js?v=1.3.1"></script>
-<script src="/tvair-action-button-state.js?v=1.3.1"></script>
-<script src="/tvair-reservation-cancel-request.js?v=1.3.1"></script>
-<script src="/tvair-reservation-action-state.js?v=1.3.1"></script>
-<script src="/tvair-program-time-action.js?v=1.3.1"></script>
-<script src="/genre-shared.js?v=1.3.1"></script>
-<script src="/tvair-user-log.js?v=1.3.1"></script>
+<script src="/tvair-theme.js?v=1.3.2"></script>
+<script src="/tvair-page-view-state.js?v=1.3.2"></script>
+<script src="/tvair-action-button-state.js?v=1.3.2"></script>
+<script src="/tvair-reservation-cancel-request.js?v=1.3.2"></script>
+<script src="/tvair-reservation-action-state.js?v=1.3.2"></script>
+<script src="/tvair-program-time-action.js?v=1.3.2"></script>
+<script src="/genre-shared.js?v=1.3.2"></script>
+<script src="/tvair-user-log.js?v=1.3.2"></script>
 
 
 
@@ -848,42 +848,32 @@ function renderLogPresentationRows(tbody, empty){
 }
 
 async function loadCore(forceRender=false){
-  const requestGeneration = beginReservationSnapshotRequest();
   await ensureReservationGenreColorsSynced();
-  const reservationResponse = await fetch('/api/reservations', { cache:'no-store' }).catch(()=>null);
-  const nextData = await readJsonSafely(reservationResponse, []);
   await loadStationChannelMeta();
-
-  // A newer action/poll already owns publication. Do not let this older full refresh
-  // alter allData, render ancillary sections against an obsolete reservation snapshot,
-  // or surface an obsolete request error.
-  if(!isCurrentReservationSnapshotRequest(requestGeneration)) return false;
-
-  if(!reservationResponse || !reservationResponse.ok){
+  const result = await reloadReservationRowsOnly(forceRender);
+  if(result.status !== 'applied'){
     if(currentFilter !== 'keyword' && currentFilter !== 'done'){
-      showToast('取得エラー: 予約一覧の取得に失敗しました。');
+      reportReservationSnapshotFailure(result, '取得エラー: 予約一覧の取得に失敗しました。');
     }
-    return false;
+    return result;
   }
+  if(!isCurrentReservationSnapshotRequest(result.generation)) return {status:'superseded'};
 
-  const reservationChanged = stableSignature(nextData) !== lastReservationSignature;
-  applyReservationSnapshot(requestGeneration, nextData, forceRender);
-
-  const userEventsChanged = await loadUserEvents(currentFilter === 'done');
-  const logPresentationChanged = await loadLogPresentation(currentFilter === 'done');
-  if(!isCurrentReservationSnapshotRequest(requestGeneration)) return false;
-  if(currentFilter === 'done' && (userEventsChanged || logPresentationChanged) && !reservationChanged) render();
-
-  await loadKeywordReservations(currentFilter === 'keyword');
-  // Only the visible candidate tab owns a background refresh. Previously every
-  // visited candidate tab was refreshed on focus, visibility and poll, causing
-  // duplicate 7-day EPG requests and competing renders.
+  // Only the current visible tab may consume ancillary data.
+  if(currentFilter === 'done'){
+    const [userEventsChanged, logPresentationChanged] = await Promise.all([
+      loadUserEvents(true), loadLogPresentation(true)
+    ]);
+    if(!isCurrentReservationSnapshotRequest(result.generation)) return {status:'superseded'};
+    if(currentFilter === 'done' && (userEventsChanged || logPresentationChanged) && !result.changed) render();
+  }
+  if(currentFilter === 'keyword') await loadKeywordReservations(true);
   if(currentFilter === 'newprogram' || currentFilter === 'finalepisode') {
     await loadTaggedPrograms(currentFilter, false);
   }
-  if(!isCurrentReservationSnapshotRequest(requestGeneration)) return false;
+  if(!isCurrentReservationSnapshotRequest(result.generation)) return {status:'superseded'};
   updateReservationColumnWidthVars();
-  return true;
+  return result;
 }
 
 async function load(forceRender=false){
@@ -898,20 +888,42 @@ async function load(forceRender=false){
 }
 
 
-async function reloadReservationRowsOnly(forceRender=true){
-  // release_contract ReservationListActionRefreshContract:
-  // Row-level actions only need the reservation list as their immediate UI source.
-  // All reservation snapshots share the same publication generation, so an older
-  // poll/focus request can never overwrite this action result afterward.
-  const requestGeneration = beginReservationSnapshotRequest();
-  const reservationResponse = await fetch('/api/reservations', { cache:'no-store' }).catch(()=>null);
-  const nextData = await readJsonSafely(reservationResponse, []);
-  if(!isCurrentReservationSnapshotRequest(requestGeneration)) return false;
-  if(!reservationResponse || !reservationResponse.ok){
-    showToast('取得エラー: 予約一覧の取得に失敗しました。');
-    return false;
+let reservationSnapshotReadInFlight = null;
+function reloadReservationRowsOnly(forceRender=true){
+  // All reservation reads share one in-flight request. A row mutation invalidates
+  // its generation, so its older response can never overwrite the action result.
+  const existing = reservationSnapshotReadInFlight;
+  if(existing && isCurrentReservationSnapshotRequest(existing.generation)){
+    existing.forceRender ||= forceRender;
+    return existing.promise;
   }
-  return applyReservationSnapshot(requestGeneration, nextData, forceRender);
+  const flight = {generation:beginReservationSnapshotRequest(), forceRender, promise:null};
+  flight.promise = (async () => {
+    try{
+      const response = await fetch('/api/reservations', {cache:'no-store'});
+      if(!response.ok) throw new Error('reservation_http_failure');
+      const nextData = await response.json();
+      if(!Array.isArray(nextData)) throw new Error('reservation_invalid_snapshot');
+      if(!isCurrentReservationSnapshotRequest(flight.generation)) return {status:'superseded'};
+      const changed = stableSignature(nextData) !== lastReservationSignature;
+      applyReservationSnapshot(flight.generation, nextData, flight.forceRender);
+      return {status:'applied', generation:flight.generation, changed};
+    }catch(_){
+      if(!isCurrentReservationSnapshotRequest(flight.generation)) return {status:'superseded'};
+      return {status:'failed', errorReported:false};
+    }
+  })().finally(() => {
+    // An invalidated read may finish after its successor has already started.
+    if(reservationSnapshotReadInFlight === flight) reservationSnapshotReadInFlight = null;
+  });
+  reservationSnapshotReadInFlight = flight;
+  return flight.promise;
+}
+
+function reportReservationSnapshotFailure(result, message){
+  if(result.status !== 'failed' || result.errorReported) return;
+  result.errorReported = true;
+  showToast(message, 3200, 'error');
 }
 
 async function refreshReservations(btn){
@@ -924,12 +936,13 @@ async function refreshReservations(btn){
     // Manual refresh is a canonical snapshot read only.  Reservation/allocation state
     // must already be settled by the operation that changed it; this button must not
     // re-run rule synchronization, allocation, PreRecEpg, or Wake reconstruction.
-    const applied = await reloadReservationRowsOnly(true);
-    if(applied && currentFilter === 'keyword') await loadKeywordReservations(false);
-    if(!applied){
-      showToast(`${refreshLabel}の更新に失敗しました。`, 3200, 'error');
+    const result = await reloadReservationRowsOnly(true);
+    if(result.status === 'superseded') return;
+    if(result.status === 'failed'){
+      reportReservationSnapshotFailure(result, `${refreshLabel}の更新に失敗しました。`);
       return;
     }
+    if(currentFilter === 'keyword') await loadKeywordReservations(false);
     scheduleNextPoll(true);
     // Manual refresh is an explicit re-read of the current reservation subtab.
     // The reservation page owns #content-region as its only vertical scroll root,
@@ -1900,12 +1913,13 @@ document.addEventListener('DOMContentLoaded', ()=>{
 });
 
 </script>
-<script src="/tvair-notification.js?v=1.3.1"></script>
-<script src="/tvair-epg-run-contract.js?v=1.3.1"></script>
-<script src="/tvair-settings-host.js?v=1.3.1"></script>
-<script src="/tvair-menu-spine.js?v=1.3.1"></script>
+<script src="/tvair-notification.js?v=1.3.2"></script>
+<script src="/tvair-epg-run-contract.js?v=1.3.2"></script>
+<script src="/tvair-settings-host.js?v=1.3.2"></script>
+<script src="/tvair-menu-spine.js?v=1.3.2"></script>
 </body>
 </html>
+
 
 
 

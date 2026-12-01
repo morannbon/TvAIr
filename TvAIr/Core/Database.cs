@@ -1,4 +1,4 @@
-﻿using Microsoft.Data.Sqlite;
+using Microsoft.Data.Sqlite;
 
 namespace TvAIr.Core;
 
@@ -169,13 +169,12 @@ public sealed class Database
             CREATE INDEX IF NOT EXISTS idx_reservations_status
                 ON reservations (status, start_time);
 
-            -- Logical PreRec responsibility ownership, independent of the physical
-            -- tuner selected when an EPG worker is actually admitted.
-            -- One priority can own only one parent, and a parent can have only one owner.
+            -- Each recording owns one PreRec assignment; a tuner can serve multiple windows.
             CREATE TABLE IF NOT EXISTS system_epg_priority_ownership (
-                priority_name       TEXT PRIMARY KEY COLLATE NOCASE,
+                priority_name       TEXT NOT NULL COLLATE NOCASE,
                 group_name          TEXT NOT NULL,
-                parent_reservation_id INTEGER NOT NULL UNIQUE
+                parent_reservation_id INTEGER PRIMARY KEY,
+                is_feasible INTEGER NOT NULL DEFAULT 1
             );
 
             CREATE TABLE IF NOT EXISTS recording_start_failure_provenance (
@@ -387,6 +386,27 @@ public sealed class Database
             );
             """;
         cmd.ExecuteNonQuery();
+        using var schema = con.CreateCommand();
+        schema.CommandText = "SELECT pk FROM pragma_table_info('system_epg_priority_ownership') WHERE name='priority_name'";
+        if (Convert.ToInt32(schema.ExecuteScalar()) != 0)
+        {
+            using var tx = con.BeginTransaction();
+            using var rebuild = con.CreateCommand();
+            rebuild.Transaction = tx;
+            rebuild.CommandText = """
+                ALTER TABLE system_epg_priority_ownership RENAME TO system_epg_priority_ownership_previous;
+                CREATE TABLE system_epg_priority_ownership (
+                    priority_name TEXT NOT NULL COLLATE NOCASE,
+                    group_name TEXT NOT NULL,
+                    parent_reservation_id INTEGER PRIMARY KEY,
+                    is_feasible INTEGER NOT NULL DEFAULT 1);
+                INSERT INTO system_epg_priority_ownership(priority_name,group_name,parent_reservation_id) SELECT priority_name,group_name,parent_reservation_id
+                    FROM system_epg_priority_ownership_previous;
+                DROP TABLE system_epg_priority_ownership_previous;
+                """;
+            rebuild.ExecuteNonQuery();
+            tx.Commit();
+        }
     }
 
 }

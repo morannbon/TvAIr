@@ -1,4 +1,4 @@
-﻿/*
+/*
  * 共通割り当てルートの不変条件:
  * - 割り当て順序、single-flight、authoritative commit、Mutation/Wake投影はこの経路へ集約する。
  * - 録画実行はTvAIrEpgRec共通TS runtimeへ渡し、別の録画起動・待機・補正経路を作らない。
@@ -153,6 +153,7 @@ public sealed class ReservationAllocationRouteService
     public IReadOnlyList<Reservation> GetReservationCancellationTargets(int id)
         => _store.GetReservationCancellationTargets(id,
             _ini.AutomaticChainRecordingEnabled || !_ini.UserChainRecordingEnabled);
+
 
     private string EffectiveChainMode => _ini.LaterProgramPriority ? _ini.ChainReservationMode : ChainModeContract.Disabled;
 
@@ -1272,6 +1273,25 @@ public sealed class ReservationAllocationRouteService
 
     internal IReadOnlySet<int> GetActiveSharedCaptureChainRootIds()
         => Resolve<ReservationScheduler>()?.GetActiveSharedCaptureChainRootIds() ?? new HashSet<int>();
+
+    internal IReadOnlyList<Reservation> GetPreRecordOccupancySnapshot(IReadOnlyList<Reservation> rows, DateTime now)
+    {
+        var plan = Resolve<SystemEpgResponsibilityPlanService>()?.Build(rows, now);
+        if (plan is null) return rows;
+        var byParent = plan.PreRecordResponsibilities.ToDictionary(x => x.ParentReservationId);
+        return rows.Select(row => {
+            if (!ReservationIntentContract.IsPreRecordEpg(row) || row.SourceRuleId is not int parent
+                || !byParent.TryGetValue(parent, out var owner)) return row;
+            var copy = row.SnapshotForChainRequest();
+            copy.TunerName = owner.HasPhysicalPlan ? owner.PriorityName : "";
+            return copy;
+        }).ToArray();
+    }
+
+    internal IReadOnlyList<TunerSlotStatus> GetPreRecordTunerSlots() => _tunerPool.GetStatus();
+
+    internal string? GetActivePreRecordTunerName(int id)
+        => Resolve<ReservationScheduler>()?.GetActivePreRecordTunerName(id);
 
     internal IReadOnlySet<int> GetActivePreRecordParentIds()
         => Resolve<ReservationScheduler>()?.GetActivePreRecordParentIds() ?? new HashSet<int>();

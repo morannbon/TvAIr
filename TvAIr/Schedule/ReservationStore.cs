@@ -5780,8 +5780,8 @@ WHERE id = $id
     private static string BuildPreRecordEpgStorageTitle()
     {
         // 用途の正本は Reservation.Intent=SystemPreRecordEpg。Titleはユーザー表示の基礎文言に限定する。
-        // 予約一覧の「EPG確認（T2）」等はSystemEpgResponsibilityPlanのPriorityNameからPresentation層が組み立てる。
-        // PriorityNameは論理優先度、実行物理TunerはEpgScheduler/TunerPoolの別責務であり混在させない。
+        // 予約一覧の「EPG確認（T2）」等は共通PreRec選択規則の実行予定からPresentation層が組み立てる。
+        // PriorityNameは責務管理と表示の所有者。物理実行TunerはAdmissionが別途選ぶ。
         return "EPG確認";
     }
 
