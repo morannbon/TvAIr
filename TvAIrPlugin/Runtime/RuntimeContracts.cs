@@ -473,6 +473,9 @@ public interface ITvAirPluginRuntimeContext
     global::TvAIrPlugin.Storage.ITvAirPluginStorageApi Storage { get; }
 
     global::TvAIrPlugin.ITvAirReservationsApi Reservations { get; }
+    global::TvAIrPlugin.ITvAirReservationPresentationApi ReservationPresentation => throw new NotSupportedException("ReservationPresentation requires Host Contract 1.1.21.");
+    global::TvAIrPlugin.ITvAirExecutionAuthorityApi ExecutionAuthority => throw new NotSupportedException("ExecutionAuthority requires Host Contract 1.1.25.");
+    global::TvAIrPlugin.ITvAirIncomingExecutionApi IncomingExecution => throw new NotSupportedException("IncomingExecution requires Host Contract 1.1.26.");
     global::TvAIrPlugin.ITvAirRulesApi Rules { get; }
     global::TvAIrPlugin.ITvAirRecordingsApi Recordings { get; }
     /// <summary>Recording files API; requires Host Contract 1.1.16.</summary>
@@ -499,6 +502,7 @@ public interface ITvAirPluginRuntimeContext
     global::TvAIrPlugin.ITvAirPluginSelectionsApi PluginSelections { get; }
     global::TvAIrPlugin.ITvAirExternalLookupApi ExternalLookup { get; }
     global::TvAIrPlugin.ITvAirInternetAccessApi InternetAccess { get; }
+    global::TvAIrPlugin.ITvAirLocalNetworkApi LocalNetwork => throw new NotSupportedException("LocalNetwork requires Host Contract 1.1.20.");
 }
 
 public interface ITvAirRuntimeCapabilityPlugin

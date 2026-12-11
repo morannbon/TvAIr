@@ -354,7 +354,9 @@ builder.Services.AddSingleton<ReservationMutationJournal>();
 builder.Services.AddSingleton<ReservationMutationSideEffectProjection>();
 builder.Services.AddSingleton<PluginTypedEventHub>();
 builder.Services.AddSingleton<RecordingResultStore>();
+builder.Services.AddSingleton<RecordingResultPublicationService>();
 builder.Services.AddHostedService<RecordingFileCatalogService>();
+builder.Services.AddHostedService<ExecutionImportService>();
 builder.Services.AddSingleton<PlaybackProgressStore>();
 builder.Services.AddSingleton<NormalEpgWaveOccupation>();
 builder.Services.AddSingleton<ReservationStore>();
@@ -365,6 +367,7 @@ builder.Services.AddSingleton<ReservationAllocationRouteService>();
 builder.Services.AddSingleton<ScheduledChainEditAdmission>();
 builder.Services.AddSingleton<SystemEpgResponsibilityPlanService>();
 builder.Services.AddSingleton<ReservationPresentationService>();
+builder.Services.AddSingleton<PluginReservationPresentationHost>();
 
 // ─── EPG ────────────────────────────────────────────────────────
 builder.Services.AddSingleton<EpgStore>();
@@ -465,6 +468,7 @@ builder.Services.AddSingleton<ReservationScheduler>(sp =>
         sp.GetRequiredService<UserEventLogService>(),
         sp.GetRequiredService<PluginTypedEventHub>(),
         sp.GetRequiredService<RecordingResultStore>(),
+        sp.GetRequiredService<RecordingResultPublicationService>(),
         sp.GetRequiredService<NormalEpgWaveOccupation>(),
         sp.GetRequiredService<ExternalTunerLeaseService>(),
         sp.GetRequiredService<ApplicationOperationGate>(),
@@ -607,6 +611,24 @@ app.Use(async (context, next) =>
         catch { }
     }
 
+    // Apply the UI cache policy before headers are committed, including streamed/static responses.
+    context.Response.OnStarting(() =>
+    {
+        var path = context.Request.Path.Value ?? string.Empty;
+        if (path.Equals("/", StringComparison.OrdinalIgnoreCase)
+            || path.StartsWith("/plugin/", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".html", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".js", StringComparison.OrdinalIgnoreCase)
+            || path.EndsWith(".css", StringComparison.OrdinalIgnoreCase))
+        {
+            context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
+            context.Response.Headers["Pragma"] = "no-cache";
+            context.Response.Headers["Expires"] = "0";
+            context.Response.Headers["X-TvAIr-Ui-Version"] = GetTvAIrAppVersion();
+        }
+        return Task.CompletedTask;
+    });
+
     await next();
 
     if (traceRuntimeUiActionRequest)
@@ -619,18 +641,7 @@ app.Use(async (context, next) =>
         catch { }
     }
 
-    var path = context.Request.Path.Value ?? string.Empty;
-    if (path.Equals("/", StringComparison.OrdinalIgnoreCase)
-        || path.StartsWith("/plugin/", StringComparison.OrdinalIgnoreCase)
-        || path.EndsWith(".html", StringComparison.OrdinalIgnoreCase)
-        || path.EndsWith(".js", StringComparison.OrdinalIgnoreCase)
-        || path.EndsWith(".css", StringComparison.OrdinalIgnoreCase))
-    {
-        context.Response.Headers["Cache-Control"] = "no-cache, no-store, must-revalidate";
-        context.Response.Headers["Pragma"] = "no-cache";
-        context.Response.Headers["Expires"] = "0";
-        context.Response.Headers["X-TvAIr-Ui-Version"] = GetTvAIrAppVersion();
-    }
+
 });
 
 
@@ -810,7 +821,7 @@ app.MapGet("/network-login", (HttpContext context) =>
     context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
     var html = $$$"""
 <!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TvAIr 接続</title><link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.2"></head><body class="tvair-generated-login"><main><h1>TvAIrへ接続</h1><form id="login"><label for="password">接続用パスワード</label><input id="password" type="password" autocomplete="current-password" required minlength="12"><button type="submit">接続</button><div id="message" class="message" role="status"></div></form></main>
+<title>TvAIr 接続</title><link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3"></head><body class="tvair-generated-login"><main><h1>TvAIrへ接続</h1><form id="login"><label for="password">接続用パスワード</label><input id="password" type="password" autocomplete="current-password" required minlength="12"><button type="submit">接続</button><div id="message" class="message" role="status"></div></form></main>
 <script>
 const form=document.getElementById('login'),password=document.getElementById('password'),message=document.getElementById('message');
 form.addEventListener('submit',async e=>{e.preventDefault();message.textContent='確認しています…';try{const r=await fetch('/api/network-auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:password.value}),credentials:'same-origin'});const j=await r.json().catch(()=>({}));if(!r.ok){message.textContent=j.message||'接続できませんでした。';return;}location.replace({{{returnUrlJson}}});}catch{message.textContent='接続できませんでした。';}});
@@ -1599,15 +1610,7 @@ static string ProgramGuideWaveGroupFromNetworkId(ushort networkId)
 
 static string BuildHostManagedPluginContentRoute(string contentRoute, string windowId, int revision)
 {
-    var route = string.IsNullOrWhiteSpace(contentRoute) ? "/plugin" : contentRoute.Trim();
-    var hashIndex = route.IndexOf('#');
-    var fragment = hashIndex >= 0 ? route[hashIndex..] : string.Empty;
-    if (hashIndex >= 0) route = route[..hashIndex];
-    var separator = route.Contains('?') ? "&" : "?";
-    var encodedWindowId = Uri.EscapeDataString(windowId);
-    var encodedRevision = Uri.EscapeDataString(revision.ToString(System.Globalization.CultureInfo.InvariantCulture));
-    // Host-managed tool window content must be rendered as plugin content only, not through the normal TvAIr page chrome.
-    return $"{route}{separator}__tvairWindowId={encodedWindowId}&__tvairHostWindow=1&__tvairToolHostContent=1&_tvairWindowRevision={encodedRevision}{fragment}";
+    return RuntimeToolWindowRouteContract.Build(contentRoute,windowId,revision);
 }
 
 
@@ -2047,7 +2050,7 @@ static IResult RenderPluginWindowHost(string windowId, HttpRequest http, PluginW
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{title}}</title>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.2">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
 </head>
 <body class="tvair-plugin-window-page">
 <div class="{{hostClass}}" data-window-id="{{encodedWindowId}}" data-window-revision="{{initialRevision}}" data-tool-host="{{toolHost.ToString().ToLowerInvariant()}}">
@@ -2211,12 +2214,7 @@ static bool IsToolWindowDirectContentNavigation(string? url)
 
 static string AddToolWindowDirectContentQuery(string? route)
 {
-    var target = string.IsNullOrWhiteSpace(route) ? "/plugin" : route.Trim();
-    var hashIndex = target.IndexOf('#');
-    var fragment = hashIndex >= 0 ? target[hashIndex..] : string.Empty;
-    if (hashIndex >= 0) target = target[..hashIndex];
-    var sep = target.Contains("?", StringComparison.Ordinal) ? "&" : "?";
-    return target + sep + "__tvairToolHost=1&__tvairToolHostContent=1" + fragment;
+    return RuntimeToolWindowRouteContract.Direct(route);
 }
 
 static string ResolvePluginToolWindowReturnUrl(HttpRequest http, PluginWindowRequest request, string? route)
@@ -2444,10 +2442,10 @@ static IResult RenderPluginVersionInfoPage(PluginDefaultMenuActionInfo actionInf
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{safeTitle}}</title>
-<link rel="stylesheet" href="/tvair-notification.css?v=1.3.2">
+<link rel="stylesheet" href="/tvair-notification.css?v=1.3.3">
 </head>
 <body>
-<script src="/tvair-notification.js?v=1.3.2"></script>
+<script src="/tvair-notification.js?v=1.3.3"></script>
 <script>
 document.addEventListener('DOMContentLoaded',function(){
   if(window.TvAIrNotify){ TvAIrNotify({ title:'{{safeTitle}}', message:'{{safeVersion}}', onOk:function(){ location.replace('{{safeReturn}}'); } }); }
@@ -2501,7 +2499,7 @@ static IResult RenderPluginDefaultMenuInfo(PluginDefaultMenuActionInfo actionInf
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{safeName}} 情報</title>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.2">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
 </head>
 <body class="tvair-plugin-info-page"><div class="card"><h1>{{safeName}} 情報</h1><div class="row"><div class="k">Version</div><div class="v">{{safeVersion}}</div></div><div class="row"><div class="k">Route</div><div class="v">{{safeRoute}}</div></div><div class="row"><div class="k">Action</div><div class="v">{{safeKind}}</div></div><p>{{safeDescription}}</p><a class="button" href="/">番組表へ戻る</a></div></body>
 </html>
@@ -2522,7 +2520,7 @@ static IResult PluginHtmlMessage(string title, string message, int statusCode, s
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{safeTitle}}</title>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.2">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
 </head>
 <body class="tvair-message-page"><div class="card"><h1>{{safeTitle}}</h1><p>{{safeMessage}}</p><a class="button" href="{{safeHref}}">{{safeLinkText}}</a></div></body>
 </html>
@@ -2582,7 +2580,7 @@ static string BuildPluginFloatingButtonsHtml(RuntimeUiRenderContext context, str
     if (normalized.Length == 0) return string.Empty;
 
     var sb = new System.Text.StringBuilder();
-    sb.Append("<link rel=\"stylesheet\" href=\"/tvair-generated-surfaces.css?v=1.3.2\">");
+    sb.Append("<link rel=\"stylesheet\" href=\"/tvair-generated-surfaces.css?v=1.3.3\">");
 
     foreach (var group in normalized.GroupBy(x => x.Item.Position))
     {
@@ -2771,7 +2769,8 @@ static IResult BuildPluginOwnedActionResponse(RuntimeUiActionResult result, stri
                 ? Results.Json(result) : Results.NoContent();
         }
         // Re-render only through the existing content-refresh path; never inject a second Plugin route.
-        responseMode = "refreshWindow";
+        responseMode = RuntimeUiPatchContract.ResolveActionResponseMode(responseMode,true,runtimeUiKind,patchSession?.RefreshMode,patchFailed:true);
+        refreshAfter = true;
         result.UiPatches = Array.Empty<RuntimeUiPatch>();
         log.Add("PLUGIN_RUNTIME_UI_ACTION_PATCH_FALLBACK", pluginName,
             $"action={SafePluginActionValue(action)} windowId={SafePluginActionValue(windowId)} reason={SafePluginActionValue(applied.Diagnostics)} fallback=content_refresh rule=runtime_ui_patch_common_owner_contract");
@@ -2866,7 +2865,8 @@ static IResult BuildPluginOwnedActionResponse(RuntimeUiActionResult result, stri
                 WindowId = resolvedWindowId,
                 RefreshTarget = normalizedTarget,
                 PreserveScroll = preserveScroll,
-                ForceReload = true
+                ForceReload = true,
+                ContentRoute = string.IsNullOrWhiteSpace(requestedContentRoute) ? string.Empty : requestedContentRoute.Trim()
             };
             var session = windows.Refresh(resolvedWindowId, pluginId, refreshRequest);
             if (session is not null && toolWindows is not null && http is not null)
@@ -3022,9 +3022,7 @@ static async Task<IResult> HandlePluginActionDispatchAsync(
         var effectiveContentRoute = pluginResult.RefreshRequested && !string.IsNullOrWhiteSpace(pluginResult.ContentRoute)
             ? pluginResult.ContentRoute.Trim()
             : requestedContentRoute;
-        var effectiveResponseMode = pluginResult.RefreshRequested
-            ? (actionUiKind == TvAIrPlugin.Runtime.RuntimeUiKind.Page ? responseMode : "refreshWindow")
-            : responseMode;
+        var effectiveResponseMode = RuntimeUiPatchContract.ResolveActionResponseMode(responseMode,pluginResult.RefreshRequested,actionUiKind,windows.Get(requestedWindowId)?.RefreshMode);
         var effectiveRefreshAfter = pluginResult.RefreshRequested || requestedRefreshAfter;
         log.Add("PLUGIN_RUNTIME_UI_ACTION_REFRESH_CONTRACT", pluginName,
             $"action={SafePluginActionValue(action)} result={(pluginResult.RefreshRequested ? "PLUGIN_REQUESTED" : "REQUEST_VALUES")} surface={SafePluginActionValue(actionUiKind?.ToString())} responseMode={SafePluginActionValue(effectiveResponseMode)} windowId={SafePluginActionValue(requestedWindowId)} refreshTarget={SafePluginActionValue(effectiveRefreshTarget)} preserveScroll={effectivePreserveScroll} refreshAfter={effectiveRefreshAfter} requestedResponseMode={SafePluginActionValue(responseMode)} requestedPatchCount={pluginResult.UiPatches?.Count ?? 0} refreshDecisionSource={(pluginResult.RefreshRequested ? "plugin_result" : "request_values")} contentRoute={SafePluginActionValue(effectiveContentRoute)} rule=runtime_ui_action_result_refresh_contract");
@@ -3639,16 +3637,16 @@ static string BuildPluginShellHtml(string title, string route, string pluginBody
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; media-src 'self' data:">
 <title>{{{{safeTitle}}}} - TvAIr</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.2&amp;icon=official713">
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.2&amp;icon=official713">
-<link rel="stylesheet" href="/tvair-ui-foundation.css?v=1.3.2">
-<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.2">
-<link rel="stylesheet" href="/tvair-ui-modules.css?v=1.3.2">
-<link rel="stylesheet" href="/tvair-notification.css?v=1.3.2">
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.2">
-<link rel="stylesheet" href="/tvair-settings-host.css?v=1.3.2">
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713">
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713">
+<link rel="stylesheet" href="/tvair-ui-foundation.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-ui-modules.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-notification.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-settings-host.css?v=1.3.3">
 {{{{developerThemeDiagnosticScript}}}}
-<script src="/tvair-theme.js?v=1.3.2"></script>
+<script src="/tvair-theme.js?v=1.3.3"></script>
 </head>
 <body class="tvair-non-program-page tvair-plugin-shell-page {{{{themeClass}}}}{{{{contentOnlyClass}}}}" data-plugin-route="{{{{safeRoute}}}}" data-theme="{{{{safeEffectiveTheme}}}}" data-tvair-theme="{{{{safeSelectedTheme}}}}" data-tvair-selected-theme="{{{{safeSelectedTheme}}}}" data-tvair-effective-theme="{{{{safeEffectiveTheme}}}}" data-tvair-theme-generation="{{{{safeThemeGeneration}}}}" data-tvair-theme-revision="{{{{themeRevision}}}}" data-tvair-theme-scope="all" data-tvair-theme-update-mode="{{{{themeUpdateModeToken}}}}">
 <div id="nav">
@@ -3670,11 +3668,11 @@ static string BuildPluginShellHtml(string title, string route, string pluginBody
   </main>
 </div>
 {{{{themeHotApplyScriptTag}}}}
-<script src="/tvair-notification.js?v=1.3.2"></script>
-<script src="/tvair-epg-run-contract.js?v=1.3.2"></script>
-<script src="/tvair-safe-event-host.js?v=1.3.2"></script>
-<script src="/tvair-menu-spine.js?v=1.3.2"></script>
-<script src="/tvair-settings-host.js?v=1.3.2"></script>
+<script src="/tvair-notification.js?v=1.3.3"></script>
+<script src="/tvair-epg-run-contract.js?v=1.3.3"></script>
+<script src="/tvair-safe-event-host.js?v=1.3.3"></script>
+<script src="/tvair-menu-spine.js?v=1.3.3"></script>
+<script src="/tvair-settings-host.js?v=1.3.3"></script>
 <script>
 function tvairAppendHidden(form,name,value){if(!name||value==null||value==='')return;var i=document.createElement('input');i.type='hidden';i.name=name;i.value=String(value);form.appendChild(i);}
 function tvairGetAttr(el,name){try{return el&&el.getAttribute?el.getAttribute(name)||'':'';}catch(_){return '';} }
@@ -3966,17 +3964,17 @@ static string BuildPluginToolWindowContentHtml(string title, string route, strin
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; media-src 'self' data:">
 <title>{{safeTitle}} - TvAIr Tool Window</title>
-<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.2">
+<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.3">
 {{developerThemeDiagnosticScript}}
-<script src="/tvair-theme.js?v=1.3.2"></script>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.2">
+<script src="/tvair-theme.js?v=1.3.3"></script>
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
 {{pluginHead}}
 </head>
 <body class="tvair-plugin-toolwindow-content-only {{themeClass}}" data-plugin-route="{{safeRoute}}" data-theme="{{safeEffectiveTheme}}" data-tvair-theme="{{safeSelectedTheme}}" data-tvair-selected-theme="{{safeSelectedTheme}}" data-tvair-effective-theme="{{safeEffectiveTheme}}" data-tvair-theme-generation="{{safeThemeGeneration}}" data-tvair-theme-revision="{{themeRevision}}" data-tvair-theme-scope="all" data-tvair-theme-update-mode="{{themeUpdateModeToken}}" data-tvair-host-kind="winforms_webbrowser_fallback_direct_content" data-tvair-toolwindow-contract="release_contract">
 <div class="tvair-toolwindow-content-root">
 {{pluginContent}}
 </div>
-<script src="/tvair-safe-event-host.js?v=1.3.2"></script>
+<script src="/tvair-safe-event-host.js?v=1.3.3"></script>
 <script>
 function tvairAppendHidden(form,name,value){if(!name||value==null||value==='')return;var i=document.createElement('input');i.type='hidden';i.name=name;i.value=String(value);form.appendChild(i);}
 function tvairGetAttr(el,name){try{return el&&el.getAttribute?el.getAttribute(name)||'':'';}catch(_){return '';} }
@@ -6209,6 +6207,16 @@ static string SafeProjectedEventLogValue(string? value)
     return v.Length <= 180 ? v : v[..180] + "…";
 }
 
+app.MapGet("/api/reservation-choices", (PluginRegistry registry) =>
+{
+    try{return Results.Ok(registry.CaptureReservationChoices());}
+    catch{return Results.StatusCode(503);}
+});
+app.MapPost("/api/reservation-choices/{pluginId}", (string pluginId,TvAirReservationChoiceRequest request,PluginRegistry registry) =>
+{
+    try{var result=registry.ApplyReservationChoice(pluginId,request);return result.Succeeded?Results.Ok(result):Results.Conflict(result);}
+    catch{return Results.Conflict(new TvAirReservationChoiceResult(false,"選択を変更できませんでした。"));}
+});
 // ─── 予約 API ───────────────────────────────────────────────────
 
 // 予約一覧
@@ -6221,7 +6229,7 @@ app.MapGet("/api/reservations", (ReservationPresentationService presenter, LogRe
     catch (Exception ex)
     {
         log.Add("ReservationAPI", "Get", $"/api/reservations 失敗: {ex}");
-        return Results.Json(Array.Empty<ReservationPresentationItem>());
+        return Results.StatusCode(StatusCodes.Status503ServiceUnavailable);
     }
 });
 
@@ -6608,8 +6616,10 @@ app.MapPost("/api/reservations/chain", (HttpRequest request, Reservation r, Rese
 // 取消範囲は共通ルートの方式別正本で選択し、
 // 単独／チェーン範囲とも同じ原子的取消・確定ID応答・共通割り当て出口へ通す。
 // 番組表／予約一覧など呼出画面を処理所有者にせず、解除後は必ず共通割り当てルートで再評価する。
-app.MapDelete("/api/reservations/{id}", async Task<IResult> (HttpContext context, int id, Database database, IniSettingsService ini, ReservationStore store, ReservationAllocationRouteService allocationRoute, ReservationScheduler scheduler, PluginTypedEventHub typedEvents, LogRepository log, UserEventLogService userEvents) =>
+app.MapDelete("/api/reservations/{id}", async Task<IResult> (HttpContext context, int id, Database database, IniSettingsService ini, ReservationStore store, ReservationAllocationRouteService allocationRoute, ReservationScheduler scheduler, PluginTypedEventHub typedEvents, LogRepository log, UserEventLogService userEvents, PluginRegistry registry) =>
 {
+    var externalCancellation = PluginReservationCancellationResponse.TryHandle(context, id, store, registry);
+    if (externalCancellation is not null) return externalCancellation;
     var withdrawal = await LabWithdrawalHttpEndpoint.TryHandleAsync(context, id, database, ini, store, allocationRoute, scheduler);
     if (withdrawal is not null) return withdrawal;
     using var eventScope = typedEvents.BeginOutboxScope(out var commitEvents);
@@ -8794,6 +8804,7 @@ sealed class RuntimeUiActionHttpRequest
     public string RefreshTarget { get; set; } = "content";
     public bool PreserveScroll { get; set; } = true;
 }
+
 
 
 

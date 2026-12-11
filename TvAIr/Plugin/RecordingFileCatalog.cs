@@ -12,7 +12,7 @@ namespace TvAIr.Plugin;
 
 // Durable control declarations are preparation evidence, not proof that a TS exists or is closed.
 // Only this catalog assigns the persistent release sequence. It never owns a tuner.
-public sealed class RecordingFileCatalog
+public sealed partial class RecordingFileCatalog
 {
     private static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
     private readonly string connectionString;
@@ -208,14 +208,16 @@ public sealed class RecordingFileCatalog
                 if(!cleanupReady){retained++;continue;}
                 var target=Path.GetFullPath(store);var parent=Path.GetFullPath(PendingControlDirectory)+Path.DirectorySeparatorChar;
                 if(!target.StartsWith(parent,StringComparison.OrdinalIgnoreCase))throw new InvalidDataException("Control cleanup outside catalog root.");
+                var missingOutputs=new List<RecordingFileManifest>();
                 using(var read=c.CreateCommand())
                 {
-                    read.CommandText="SELECT declaration FROM control_inputs WHERE store_path=$store";read.Parameters.AddWithValue("$store",store);
+                    read.CommandText="SELECT declaration,state FROM control_inputs WHERE store_path=$store";read.Parameters.AddWithValue("$store",store);
                     using var rows=read.ExecuteReader();
                     while(rows.Read())
                     {
                         StopToken.ThrowIfCancellationRequested();
                         var m=JsonSerializer.Deserialize<RecordingFileManifest>(rows.GetString(0),Json)!;
+                        if(rows.GetInt32(1)==2)missingOutputs.Add(m);
                         foreach(var artifact in new[]{m.ResultPath,m.RuntimeStatsPath})
                         {
                             var full=Path.GetFullPath(artifact);var owner=Path.GetDirectoryName(Path.GetFullPath(m.JobPath))!+Path.DirectorySeparatorChar;
@@ -224,6 +226,7 @@ public sealed class RecordingFileCatalog
                         }
                     }
                 }
+                foreach(var missing in missingOutputs)PreserveMissingOutput(missing);
                 Directory.Delete(target,recursive:true);
                 using(var clean=c.CreateCommand())
                 { clean.CommandText="DELETE FROM control_inputs WHERE store_path=$store; DELETE FROM control_scan WHERE store_path=$store";clean.Parameters.AddWithValue("$store",store);clean.ExecuteNonQuery(); }
@@ -235,22 +238,9 @@ public sealed class RecordingFileCatalog
     public TvAirFinalizedRecordingFilePageDto ListFinalized(TvAirFinalizedRecordingFileQueryDto? query=null)
     {
         query ??=new();
-        if(query.AfterSequence<0 || query.Limit<1 || query.Limit>500)
-            throw new ArgumentOutOfRangeException(nameof(query),"Sequence >= 0; limit 1..500.");
+        ValidateFileQuery(query);
         using var c=Open();
-        string journal;
-        using(var meta=c.CreateCommand()){meta.CommandText="SELECT value FROM catalog_meta WHERE key='journal_id'";journal=(string)meta.ExecuteScalar()!;}
-        if(query.JournalId is not null && query.JournalId!=journal)
-            throw new InvalidOperationException("Recording-file journal changed; explicit cursor reconciliation is required.");
-        if(query.AfterSequence>0)
-        {
-            if(query.JournalId is null || string.IsNullOrWhiteSpace(query.AfterRecordingFileId))
-                throw new ArgumentException("A nonzero cursor requires JournalId and AfterRecordingFileId.",nameof(query));
-            using var anchor=c.CreateCommand();anchor.CommandText="SELECT file_id FROM released_files WHERE sequence=$seq";
-            anchor.Parameters.AddWithValue("$seq",query.AfterSequence);
-            if(!string.Equals(anchor.ExecuteScalar() as string,query.AfterRecordingFileId,StringComparison.Ordinal))
-                throw new InvalidOperationException("Recording-file cursor anchor changed; explicit reconciliation is required.");
-        }
+        string journal=ReadReleasedCursor(c,query);
         using var cmd=c.CreateCommand();
         cmd.CommandText="SELECT sequence,payload FROM released_files WHERE sequence>$after ORDER BY sequence LIMIT $limit";
         cmd.Parameters.AddWithValue("$after",query.AfterSequence);cmd.Parameters.AddWithValue("$limit",query.Limit+1);
@@ -323,7 +313,7 @@ public sealed class RecordingFileCatalog
                         retainedManifest=m with {PhysicalResultJson=body.GetRawText()};
                 }
                 using var declaration=connection.CreateCommand();declaration.Transaction=tx;
-                declaration.CommandText="INSERT OR IGNORE INTO released_declarations(file_id,declaration) VALUES($id,$json)";
+                declaration.CommandText="INSERT INTO released_declarations(file_id,declaration) VALUES($id,$json) ON CONFLICT(file_id) DO UPDATE SET declaration=excluded.declaration WHERE json_extract(released_declarations.declaration,'$.MissingOutput')=1";
                 declaration.Parameters.AddWithValue("$id",m.FileId);declaration.Parameters.AddWithValue("$json",JsonSerializer.Serialize(retainedManifest,Json));
                 declaration.ExecuteNonQuery();tx.Commit();
                 log.Add("RECORDING_FILE_CATALOG", "Released",
@@ -353,7 +343,7 @@ public sealed class RecordingFileCatalog
         }
         using(var c=Open())using(var cmd=c.CreateCommand())
         {
-            cmd.CommandText="SELECT declaration FROM control_inputs WHERE json_extract(declaration,'$.ReservationId')=$id UNION ALL SELECT declaration FROM released_declarations WHERE json_extract(declaration,'$.ReservationId')=$id";
+            cmd.CommandText="SELECT declaration FROM control_inputs WHERE json_extract(declaration,'$.ReservationId')=$id UNION ALL SELECT d.declaration FROM released_declarations d JOIN released_files f ON f.file_id=d.file_id WHERE json_extract(d.declaration,'$.ReservationId')=$id";
             cmd.Parameters.AddWithValue("$id",reservationId);
             using var rows=cmd.ExecuteReader();while(rows.Read())Keep(rows.GetString(0));
         }
@@ -430,10 +420,11 @@ public sealed class RecordingFileCatalog
         cmd.Parameters.AddWithValue("$path",Path.GetFullPath(path));using var read=cmd.ExecuteReader();
         return read.Read()?JsonSerializer.Deserialize<TvAirFinalizedRecordingFileDto>(read.GetString(1),Json)! with {Sequence=read.GetInt64(0)}:null;
     }
-    internal IReadOnlyList<(TvAirFinalizedRecordingFileDto File,RecordingFileManifest? Manifest)> UnpublishedReleasedFiles()
+    internal IReadOnlyList<(TvAirFinalizedRecordingFileDto File,RecordingFileManifest? Manifest)> UnpublishedReleasedFiles(long afterSequence=0)
     {
         using var c=Open();using var cmd=c.CreateCommand();
-        cmd.CommandText="SELECT r.sequence,r.payload,d.declaration FROM released_files r LEFT JOIN released_declarations d ON d.file_id=r.file_id WHERE NOT EXISTS(SELECT 1 FROM file_publications p WHERE p.file_path=json_extract(r.payload,'$.FilePath') COLLATE NOCASE AND p.reservation_id=json_extract(r.payload,'$.ReservationId')) ORDER BY r.sequence LIMIT 64";
+        cmd.CommandText="SELECT r.sequence,r.payload,d.declaration FROM released_files r LEFT JOIN released_declarations d ON d.file_id=r.file_id WHERE r.sequence>$after AND NOT EXISTS(SELECT 1 FROM file_publications p WHERE p.file_path=json_extract(r.payload,'$.FilePath') COLLATE NOCASE AND p.reservation_id=json_extract(r.payload,'$.ReservationId')) ORDER BY r.sequence LIMIT 64";
+        cmd.Parameters.AddWithValue("$after",afterSequence);
         using var read=cmd.ExecuteReader();var rows=new List<(TvAirFinalizedRecordingFileDto,RecordingFileManifest?)>();
         while(read.Read())rows.Add((JsonSerializer.Deserialize<TvAirFinalizedRecordingFileDto>(read.GetString(1),Json)! with {Sequence=read.GetInt64(0)},read.IsDBNull(2)?null:JsonSerializer.Deserialize<RecordingFileManifest>(read.GetString(2),Json)!));
         return rows;
@@ -526,5 +517,8 @@ internal sealed record RecordingFileManifest(string FileId,string ReservationId,
     string RecoveryChainId,string Source,string Title,string ServiceName,string OutputPath,string ResultPath,
     string RuntimeStatsPath,string JobPath,int HostPid,long HostStartTicks,IReadOnlyList<TvAirPluginSelectionBindingDto> Bindings,
     DateTime? ScheduledStartTime = null, DateTime? ScheduledEndTime = null,
-    bool DiskRelayPart = false, string? PhysicalResultJson = null, string? DiskRelaySourcePath = null, int DiskRelayPartIndex = 0);
+    bool DiskRelayPart = false, string? PhysicalResultJson = null, string? DiskRelaySourcePath = null, int DiskRelayPartIndex = 0,bool MissingOutput = false,
+    ImportedRecordingFileProof? Import = null);
+internal sealed record ImportedRecordingFileProof(string ManifestId,TvAirRecordingResultDto Result);
+
 

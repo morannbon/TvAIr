@@ -1,4 +1,4 @@
-﻿using System.Globalization;
+using System.Globalization;
 using System.Text.Json;
 using TvAIr.Channel;
 using TvAIr.Core;
@@ -15,7 +15,7 @@ namespace TvAIr.Plugin;
 /// New generic plugin capability context. This is not a plugin-specific API surface.
 /// Runtime plugins receive this capability surface through ITvAirPluginContext.
 /// </summary>
-internal sealed class PluginCapabilityContext : ITvAirPluginContext
+internal sealed partial class PluginCapabilityContext : ITvAirPluginContext
 {
     public PluginCapabilityContext(
         LogRepository log,
@@ -24,6 +24,7 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
         ProgramProjectionReservationSyncService projectionReservationSync,
         LogPresentationStore logPresentationStore,
         PluginReadModelSource readModels,
+        PluginReservationPresentationHost reservationPresentation,
         ChannelServiceAccessPolicy serviceAccess,
         PluginReservationOperationService reservationOperations,
         PluginReservationPlanningService reservationPlanning,
@@ -50,6 +51,7 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
         ReservationScheduler reservationScheduler,
         PluginManagedExternalLookupHost externalLookupHost,
         PluginInternetAccessGate internetAccessGate,
+        NetworkUsageGate networkUsage,
         PluginExternalJobHost externalJobHost,
         PluginPowerInhibitionHost powerInhibitionHost,
         string pluginId,
@@ -63,6 +65,9 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
         LogPresentation = new LogPresentationApi(normalizedPluginId, logPresentationStore, log, permissionGate);
         RecordingQualityPresentation = new RecordingQualityPresentationApi(normalizedPluginId, logPresentationStore, log, permissionGate);
         Reservations = new ReservationsApi(normalizedPluginId, readModels, serviceAccess, reservationOperations, reservationPlanning, permissionGate);
+        ReservationPresentation = new ReservationPresentationApi(reservationPresentation, permissionGate);
+        ExecutionAuthority = new ExecutionAuthorityApi(reservationOperations.ExecutionStore,normalizedPluginId,permissionGate){CancellationSingleMode=()=>reservationOperations.ExecutionRoute.CancelsSelectedProgramOnly,CancellationRoute=reservationOperations.ExecutionRoute};
+        IncomingExecution = new IncomingExecutionApi(reservationOperations.ExecutionStore,reservationOperations.ExecutionRoute,serviceAccess,recordingResults,normalizedPluginId,permissionGate);
         Rules = new RulesApi(readModels, permissionGate);
         Recordings = new RecordingsApi(readModels, recordingResults, reservationScheduler, permissionGate);
         RecordingFiles = new RecordingFilesApi(readModels, recordingResults, permissionGate);
@@ -105,12 +110,16 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
         PluginSelections = new PluginSelectionsApi(registry, normalizedPluginId);
         ExternalLookup = new ExternalLookupApi(normalizedPluginId, pluginDisplayName, externalLookupHost, permissionGate);
         InternetAccess = new InternetAccessApi(normalizedPluginId, internetAccessGate, permissionGate);
+        LocalNetwork = new LocalNetworkApi(networkUsage, permissionGate);
     }
 
     public ITvAirLogsApi Logs { get; }
     public ITvAirLogPresentationApi LogPresentation { get; }
     public ITvAirRecordingQualityPresentationApi RecordingQualityPresentation { get; }
     public ITvAirReservationsApi Reservations { get; }
+    public ITvAirReservationPresentationApi ReservationPresentation { get; }
+    public ITvAirExecutionAuthorityApi ExecutionAuthority { get; }
+    public ITvAirIncomingExecutionApi IncomingExecution { get; }
     public ITvAirRulesApi Rules { get; }
     public ITvAirRecordingsApi Recordings { get; }
     public ITvAirRecordingFilesApi RecordingFiles { get; }
@@ -142,6 +151,30 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
     public ITvAirPluginSelectionsApi PluginSelections { get; }
     public ITvAirExternalLookupApi ExternalLookup { get; }
     public ITvAirInternetAccessApi InternetAccess { get; }
+    public ITvAirLocalNetworkApi LocalNetwork { get; }
+
+    private sealed class ReservationPresentationApi(PluginReservationPresentationHost presentation, CapabilityPermissionGate permissions) : ITvAirReservationPresentationApi
+    {
+        public TvAirReservationPresentationSnapshotDto Capture()
+        {
+            permissions.Require(nameof(ReservationPresentationApi), PluginPermission.ReadReservations);
+            return presentation.Capture();
+        }
+    }
+
+    private sealed class LocalNetworkApi(NetworkUsageGate network, CapabilityPermissionGate permissions) : ITvAirLocalNetworkApi
+    {
+        public TvAirLocalNetworkStateDto GetState() => new()
+        {
+            PluginDeclaredPermission = permissions.Has(PluginPermission.UseLocalNetwork),
+            NetworkUsageEnabled = network.Enabled, LanAccessEnabled = network.LanEnabled
+        };
+        public CancellationTokenSource CreateLinkedCancellation(CancellationToken cancellationToken = default)
+        {
+            permissions.Require(nameof(LocalNetworkApi), PluginPermission.UseLocalNetwork);
+            return network.CreateLocalNetworkLinkedCancellation(cancellationToken);
+        }
+    }
 
 
     private sealed class PowerInhibitionApi(string pluginId, PluginPowerInhibitionHost host, CapabilityPermissionGate permissions) : ITvAirPowerInhibitionApi
@@ -337,6 +370,12 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
             permissions.Require(nameof(LogsApi), PluginPermission.WriteLogs);
             ArgumentNullException.ThrowIfNull(entry);
             pluginLog.Write(entry.Level, entry.Category, entry.Message);
+        }
+
+        public void WriteOperational(TvAirOperationalLogDto entry)
+        {
+            permissions.Require(nameof(LogsApi), PluginPermission.WriteLogs);
+            pluginLog.WriteOperational(entry);
         }
 
         public void AddTimeline(string title, string message)
@@ -774,6 +813,7 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
                     DropCount = result?.Drop,
                     ErrorCount = result?.Error,
                     ScrambleCount = result?.Scramble,
+                    TargetServiceScrambleCount = result?.TargetServiceScramble,
                     QualityDataAvailable = result?.QualityDataAvailable ?? false,
                     QualityCompleteness = result?.QualityCompleteness ?? string.Empty,
                     QualitySource = result?.QualitySource ?? string.Empty,
@@ -855,6 +895,7 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
                 DropCount = result.Drop,
                 ErrorCount = result.Error,
                 ScrambleCount = result.Scramble,
+                TargetServiceScrambleCount = result.TargetServiceScramble,
                 Summary = result.EndReason
             };
         }
@@ -909,7 +950,12 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
     {
         public TvAirMediaContextSnapshotDto GetContextSnapshot(TvAirMediaContextQueryDto? query = null)
         {
-            permissions.Require(nameof(MediaInsightsApi), PluginPermission.ReadMediaInsights, PluginPermission.ReadRecordingHistory, PluginPermission.ReadReservations, PluginPermission.ReadPlaybackProgress);
+            if (!permissions.Has(PluginPermission.ReadMediaInsights))
+            {
+                permissions.Require(nameof(MediaInsightsApi), PluginPermission.ReadRecordingHistory);
+                permissions.Require(nameof(MediaInsightsApi), PluginPermission.ReadReservations);
+                permissions.Require(nameof(MediaInsightsApi), PluginPermission.ReadPlaybackProgress);
+            }
             var capturedAt = DateTimeOffset.Now;
             var to = query?.To ?? capturedAt;
             var from = query?.From ?? to.AddDays(-90);
@@ -1003,6 +1049,16 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
         {
             permissions.Require(nameof(ContentDiscoveryApi), PluginPermission.ReadContentDiscovery, PluginPermission.ReadProgramGuideProjection, PluginPermission.ReadRecordingHistory, PluginPermission.ReadPlaybackProgress);
             ArgumentNullException.ThrowIfNull(query);
+            if (!permissions.Has(PluginPermission.ReadContentDiscovery))
+            {
+                if (query.IncludeLive)
+                    permissions.Require(nameof(ContentDiscoveryApi), PluginPermission.ReadProgramGuideProjection);
+                if (query.IncludeRecordings)
+                {
+                    permissions.Require(nameof(ContentDiscoveryApi), PluginPermission.ReadRecordingHistory);
+                    permissions.Require(nameof(ContentDiscoveryApi), PluginPermission.ReadPlaybackProgress);
+                }
+            }
             var now = query.Now ?? DateTimeOffset.Now;
             var maximumSeconds = Math.Clamp(query.MaximumAvailableMinutes, 1, 24 * 60) * 60L;
             var limit = Math.Clamp(query.Limit, 1, 1000);
@@ -1042,6 +1098,8 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
                     var reservationId = FormatReservationId(r.Id);
                     var recordingResult = recordingResults.Get(reservationId);
                     if (!IsPlayableCompletedRecording(r, recordingResult)) continue;
+                    var metadata = ResolveRecordingProgramMetadata(readModels, recordingResults, r);
+                    if (!string.IsNullOrWhiteSpace(metadata.Genre) && excluded.Contains(metadata.Genre)) continue;
                     var recordingId = recordingResult?.RecordingId ?? reservationId;
                     progress.TryGetValue(recordingId, out var state);
                     var total = state?.DurationSeconds > 0 ? state.DurationSeconds : Math.Max(0, (long)(r.EndTime - r.StartTime).TotalSeconds);
@@ -1054,6 +1112,7 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
                     {
                         ContentId = $"recording:{recordingId}", Kind = "recording", Title = r.Title, ServiceName = readModels.ResolveCurrentServiceName(r),
                         NetworkId = r.NetworkId, TransportStreamId = r.TransportStreamId, ServiceId = r.ServiceId,
+                        Genre = metadata.Genre,
                         Start = new DateTimeOffset(r.StartTime), End = new DateTimeOffset(r.EndTime), TotalSeconds = total,
                         RemainingSeconds = remaining, ResumePositionSeconds = position, IsUnwatched = unwatched,
                         CanPlayRecording = true, CanResume = resumable, MatchReason = resumable ? "resume_within_time" : "recording_within_time"
@@ -2140,6 +2199,13 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
                 TvTestPluginsDirectory = ini.TvTestPluginsDirectory
             };
         }
+        public string GetRecordingDirectory()
+        {
+            permissions.Require(nameof(SettingsApi), PluginPermission.ReadSafePaths);
+            if(!TvTestRecordingDirectoryResolver.TryResolve(ini.TvTestExecutablePath,out var directory,out _))
+                throw new InvalidOperationException("recording_directory_unresolved");
+            return directory;
+        }
     }
 
     private sealed class SystemApi : ITvAirSystemApi
@@ -2410,7 +2476,15 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
             if (!_toolWindows.IsHostAlive(windowId))
                 return TvAIrPlugin.Runtime.TvAirOperationResult.Fail(TvAIrPlugin.Runtime.TvAirErrorCode.EntityNotFound, "Tool window is not open.");
 
-            var contentRoute = string.IsNullOrWhiteSpace(request.ContentRoute) ? session.ContentRoute : request.ContentRoute.Trim();
+            session = _sessions.Refresh(windowId, _pluginId, new PluginWindowRequest
+            {
+                ContentRoute = request.ContentRoute ?? string.Empty,
+                PreserveScroll = session.PreserveScroll,
+                ForceReload = true
+            });
+            if (session is null)
+                return TvAIrPlugin.Runtime.TvAirOperationResult.Fail(TvAIrPlugin.Runtime.TvAirErrorCode.EntityNotFound, "Tool window was closed.");
+            var contentRoute = session.ContentRoute;
             var navigationUrl = BuildToolWindowNavigationUrl(contentRoute, session);
             var absoluteUrl = BuildAbsoluteLocalUrl(_ini.Port, navigationUrl);
             var result = _toolWindows.RefreshExisting(session, absoluteUrl);
@@ -2624,19 +2698,7 @@ internal sealed class PluginCapabilityContext : ITvAirPluginContext
 
         private static string BuildToolWindowNavigationUrl(string windowUrl, PluginWindowSession session)
         {
-            var target = string.IsNullOrWhiteSpace(windowUrl) ? session.ContentRoute : windowUrl.Trim();
-            var fragmentIndex = target.IndexOf('#');
-            var fragment = fragmentIndex >= 0 ? target[fragmentIndex..] : string.Empty;
-            if (fragmentIndex >= 0) target = target[..fragmentIndex];
-
-            var sep = target.Contains('?', StringComparison.Ordinal) ? "&" : "?";
-            return target + sep
-                + "__tvairWindowId=" + Uri.EscapeDataString(session.WindowId)
-                + "&__tvairHostWindow=1"
-                + "&__tvairToolHostContent=1"
-                + "&_tvairWindowRevision=" + session.Revision.ToString(CultureInfo.InvariantCulture)
-                + "&__tvairToolHost=1"
-                + fragment;
+            return RuntimeToolWindowRouteContract.Build(string.IsNullOrWhiteSpace(windowUrl)?session.ContentRoute:windowUrl,session.WindowId,session.Revision,direct:true);
         }
     }
 

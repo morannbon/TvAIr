@@ -6,7 +6,7 @@ using TvAIr.Channel;
 namespace TvAIr.Schedule;
 
 /// <summary>
-/// ①は3時間以内の対象予約全件、②は①がない放送波の先頭一件。
+/// ①は3時間以内の対象予約、②は①がない放送波の先頭一件。担当は各チューナーに一件だけ。
 /// 共通割当ルートが子予約の登録後に担当を確定する。読み取りは担当を更新しない。
 /// ③④は①②を持たないチューナーへ割り当て、定時EPGの配置正本はEpgSchedulerを使う。
 /// 物理占有予定は実行時と同じ候補選択を使い、実行中は取得済みリースを優先する。
@@ -163,6 +163,8 @@ public sealed class SystemEpgResponsibilityPlanService
     private SystemEpgResponsibilityPlan BuildCore(
         IReadOnlyList<Reservation> reservations, DateTime now, bool advanceOwnership)
     {
+        var localScheduled=_store.ForLocalExecution(reservations.Where(r=>r.Status==ReservationStatus.Scheduled).ToArray()).Select(r=>r.Id).ToHashSet();
+        reservations=reservations.Where(r=>r.Status!=ReservationStatus.Scheduled||localScheduled.Contains(r.Id)).ToArray();
         var recordingTuners = _tunerProfiles
             .Where(t => !string.Equals(IniSettingsService.NormalizeTunerRole(t.Role), "Viewing", StringComparison.OrdinalIgnoreCase))
             .Where(t => !string.IsNullOrWhiteSpace(t.Name))
@@ -275,6 +277,8 @@ public sealed class SystemEpgResponsibilityPlanService
             var owners = new Dictionary<int, (string Group, string Tuner, bool Feasible)>();
             var slots = _allocationRoute.GetPreRecordTunerSlots();
             var planned = new List<Reservation>();
+            var assignedPriorities = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var assignedParents = new Dictionary<string, ParentWindow>(StringComparer.OrdinalIgnoreCase);
             var targets = candidates.GroupBy(x => x.Group, StringComparer.OrdinalIgnoreCase)
                 .SelectMany(g => {
                     var near = g.Where(x => x.IsActiveIntent || x.Parent.StartTime <= nearHorizon).ToArray();
@@ -298,21 +302,38 @@ public sealed class SystemEpgResponsibilityPlanService
                 }
                 else
                 {
-                    var safe = PreRecordTunerSelection.Candidates(candidate.Parent, candidate.Start,
+                    // A near-window transition is eligibility, not a second responsibility on one tuner.
+                    // Wait for the preceding responsibility when both recording slots are disjoint
+                    // and its complete confirmation window ends before this configured PreRec start.
+                    if (active is null && !string.IsNullOrWhiteSpace(candidate.Parent.TunerName)
+                        && assignedParents.TryGetValue(candidate.Parent.TunerName, out var preceding)
+                        && preceding.End <= candidate.Start
+                        && preceding.Parent.EndTime.AddSeconds(_ini.PostEndMarginSeconds)
+                            <= candidate.Parent.StartTime.AddSeconds(-_ini.PreStartMarginSeconds))
+                        continue;
+                    var safeCandidates = PreRecordTunerSelection.Candidates(candidate.Parent, candidate.Start,
                         new[] { candidate.End, candidate.Parent.StartTime.AddSeconds(-_ini.PreStartMarginSeconds - PreRecordTunerSelection.StopBeforeRecordingDueSeconds) }.Min(), now,
                         slots, reservations.Where(r => r.Source != ReservationSource.Epg).Concat(planned).ToArray(),
                         _ini.PreStartMarginSeconds, _ini.PostEndMarginSeconds,
                         slot => ChannelServiceAccessSnapshot.SupportsGroup(slot.Group, candidate.Group)
                             && recordingTuners.Any(t => t.Name.Equals(slot.Name, StringComparison.OrdinalIgnoreCase)
-                                && channelSnapshot.CanTune(t, candidate.Parent))).FirstOrDefault();
+                                && channelSnapshot.CanTune(t, candidate.Parent)), assignedPriorities);
+                    // Reevaluate unstarted owners against the recording preference on every common-route commit.
+                    var safe = safeCandidates.FirstOrDefault();
                     // A responsibility remains pending when no physical slot is currently feasible.
                     // It must not claim another tuner's Daily responsibility or disappear.
-                    tuner = active ?? safe?.Slot.Name ?? candidate.Parent.TunerName ?? "";
+                    tuner = active ?? safe?.Slot.Name
+                        ?? recordingTuners.Where(t => !assignedPriorities.Contains(t.Name)
+                            && channelSnapshot.CanTune(t, candidate.Parent))
+                            .OrderByDescending(t => t.Name.Equals(candidate.Parent.TunerName, StringComparison.OrdinalIgnoreCase))
+                            .Select(t => t.Name).FirstOrDefault() ?? "";
                     feasible = active is not null || safe is not null;
                 }
                 if (string.IsNullOrWhiteSpace(tuner) || !recordingTuners.Any(t =>
-                    t.Name.Equals(tuner, StringComparison.OrdinalIgnoreCase) && channelSnapshot.CanTune(t, candidate.Parent))) continue;
+                    t.Name.Equals(tuner, StringComparison.OrdinalIgnoreCase) && channelSnapshot.CanTune(t, candidate.Parent))
+                    || !assignedPriorities.Add(tuner)) continue;
                 owners[candidate.Parent.Id] = (candidate.Group, tuner, feasible);
+                assignedParents[tuner] = candidate;
                 selected.Add(new(candidate.Parent.Id, candidate.Group, candidate.Start, candidate.End, tuner) { HasPhysicalPlan = feasible });
                 if (feasible) planned.Add(new Reservation { Id = -candidate.Parent.Id, Source=ReservationSource.Epg,
                     Intent=ReservationIntent.SystemPreRecordEpg, SourceRuleId=candidate.Parent.Id,

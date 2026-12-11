@@ -1,13 +1,13 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project>
   <PropertyGroup>
-    <TvAIrProductVersion>1.3.2</TvAIrProductVersion>
-    <TvAIrFileVersion>1.3.2.0</TvAIrFileVersion>
-    <TvAIrAssemblyVersion>1.3.2.0</TvAIrAssemblyVersion>
+    <TvAIrProductVersion>1.3.3</TvAIrProductVersion>
+    <TvAIrFileVersion>1.3.3.0</TvAIrFileVersion>
+    <TvAIrAssemblyVersion>1.3.3.0</TvAIrAssemblyVersion>
     <TreatWarningsAsErrors Condition="'$(Configuration)' == 'Release'">true</TreatWarningsAsErrors>
-    <TvAIrPluginSdkVersion>1.1.19</TvAIrPluginSdkVersion>
+    <TvAIrPluginSdkVersion>1.1.48</TvAIrPluginSdkVersion>
     <TvAIrPluginSdkAssemblyVersion>1.0.0.0</TvAIrPluginSdkAssemblyVersion>
-    <TvAIrPluginHostContractVersion>1.1.19</TvAIrPluginHostContractVersion>
+    <TvAIrPluginHostContractVersion>1.1.48</TvAIrPluginHostContractVersion>
     <TvAIrPublicContractName>release_contract</TvAIrPublicContractName>
     <TvAIrPluginHostContractName>plugin-host-foundation</TvAIrPluginHostContractName>
     <TvAIrPluginCompatibilityMajor>1</TvAIrPluginCompatibilityMajor>
@@ -15,4 +15,7 @@
     <!-- Developer Diagnostics build boundary. Developer builds default ON; public builds explicitly select OFF. User operational logs remain enabled. -->
     <TvAIrDeveloperDiagnostics>false</TvAIrDeveloperDiagnostics>
   </PropertyGroup>
+  <ItemGroup Condition="'$(TvAIrDeveloperDiagnostics)' == 'true' And ('$(MSBuildProjectName)' == 'TvAIr' Or '$(MSBuildProjectName)' == 'TvAIrEpgRec')">
+    <AssemblyMetadata Include="TvAIrDeveloperBuildNumber" Value="$(TvAIrDeveloperBuildNumber)" />
+  </ItemGroup>
 </Project>

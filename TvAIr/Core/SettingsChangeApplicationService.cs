@@ -526,9 +526,10 @@ public sealed class SettingsChangeApplicationService
         var postCommitWarnings = new List<string>();
         var revokedNetworkSessions = 0;
         var clearedNetworkLoginFailures = 0;
+        if (networkUsageChanged || before.NetworkLanAccessEnabled != after.NetworkLanAccessEnabled)
+            _networkUsage.ApplyPolicy(after.NetworkUsageEnabled, after.NetworkLanAccessEnabled);
         if (networkUsageChanged)
         {
-            _networkUsage.Apply(after.NetworkUsageEnabled);
             _log.Add("NETWORK_USAGE_MASTER", "Settings",
                 $"result=CHANGED enabled={after.NetworkUsageEnabled} mode={(after.NetworkUsageEnabled ? "normal" : "closed_network")} nonLoopback={(after.NetworkUsageEnabled ? "evaluate_lower_policy" : "deny")} inFlightExternal={(after.NetworkUsageEnabled ? "unchanged" : "cancel")} rule=network_usage_master_contract");
 

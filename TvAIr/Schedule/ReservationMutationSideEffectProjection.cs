@@ -234,7 +234,8 @@ public sealed class ReservationMutationSideEffectProjection : IDisposable
             case ReservationMutationKind.Added when after is not null:
                 // RESERVATION_USER_EVENT_TIMESTAMP_SINGLE_SOURCE:
                 // Creation time is committed with the reservation row; the projection must not mint a later wall-clock time.
-                userEvents.AddReservationAdded(after, id, after.CreatedAt);
+                mutation.Metadata.TryGetValue("keywordMatchEvidence", out var keywordMatchEvidence);
+                userEvents.AddReservationAdded(after, id, after.CreatedAt, keywordMatchEvidence);
                 break;
             case ReservationMutationKind.Removed when before is not null:
                 userEvents.AddReservationDeleted(before, id);

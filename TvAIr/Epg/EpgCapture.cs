@@ -374,6 +374,8 @@ public sealed class EpgCapture
         foreach (var worker in workers)
         {
             var snapshot = worker.Snapshot();
+            if (snapshot.PhysicalOwnershipCompleted)
+                continue;
             if (!snapshot.PoolLeaseCurrent)
             {
                 unavailable++;
@@ -422,7 +424,7 @@ public sealed class EpgCapture
         foreach (var worker in missingCandidates)
         {
             var snapshot = worker.Snapshot();
-            if (snapshot.IsTerminal)
+            if (snapshot.IsTerminal || snapshot.PhysicalOwnershipCompleted)
                 continue;
 
             var identity = GetOwnedWorkerProcessIdentity(snapshot);
@@ -675,17 +677,6 @@ public sealed class EpgCapture
         runId = string.IsNullOrWhiteSpace(runId)
             ? $"epg-{DateTime.UtcNow:yyyyMMddHHmmssfff}-{Interlocked.Increment(ref epgRunSequence)}"
             : runId.Trim();
-        if (manageStatus) currentEpgRunId = runId;
-        activeNormalEpgRuns[runId] = 0;
-        var otherSeenReset = store.ResetOtherScheduleSeen();
-#if TVAIR_DEVELOPER_DIAGNOSTICS
-        coverageAttribution.BeginRun(runId);
-        Log("EPG_COVERAGE_ATTRIBUTION", "EPG", $"result=RESET runId={runId} otherScheduleSeenResetRows={otherSeenReset} scope=normal_epg_identity_attribution mutation=epg_cache_provenance_marker_reset rule=epg_overlay_gap_attribution");
-#endif
-        PruneCompletedEpgWorkerTasksForOldRuns(runId);
-        runtimeEpgDepthOverride = normalizedDepth;
-        Log("EPG_RUN_START", "EPG", $"EPG取得を開始します。targetScope={normalizedScope} runDepth={normalizedDepth} purpose={runPurpose} uiVisible={showProgress} uiMode={(showProgress ? "Visible" : "Silent")} rule=release_contract");
-        epgRunsAcceptingNewWorkers[runId] = 0;
         CancellationTokenSource? coverageCts = null;
         Task? coverageMonitor = null;
 
@@ -718,6 +709,18 @@ public sealed class EpgCapture
 
         try
         {
+            if (manageStatus) currentEpgRunId = runId;
+            activeNormalEpgRuns[runId] = 0;
+            var otherSeenReset = store.ResetOtherScheduleSeen();
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+            coverageAttribution.BeginRun(runId);
+            Log("EPG_COVERAGE_ATTRIBUTION", "EPG", $"result=RESET runId={runId} otherScheduleSeenResetRows={otherSeenReset} scope=normal_epg_identity_attribution mutation=epg_cache_provenance_marker_reset rule=epg_overlay_gap_attribution");
+#endif
+            PruneCompletedEpgWorkerTasksForOldRuns(runId);
+            runtimeEpgDepthOverride = normalizedDepth;
+            Log("EPG_RUN_START", "EPG", $"EPG取得を開始します。targetScope={normalizedScope} runDepth={normalizedDepth} purpose={runPurpose} uiVisible={showProgress} uiMode={(showProgress ? "Visible" : "Silent")} rule=release_contract");
+            epgRunsAcceptingNewWorkers[runId] = 0;
+
             // 管理外TVTestは監視・保護・EPG除外の対象外。
             // EPG割当はTvAIr自身のTunerPool状態だけを使用する。
             // 物理PT3チューナーの選択・包含的利用・競合処理・再配置はBonDriver_PTx/PT3側へ委ねる。
@@ -6364,6 +6367,9 @@ internal sealed record ActiveEpgWorkerSnapshot(
     bool PoolLeaseCurrent)
 {
     public bool IsTerminal => TerminalReason != EpgWorkerTerminalReason.None;
+    public bool PhysicalLeaseReleased { get; init; }
+    public bool PhysicalOwnershipCompleted => PhysicalLeaseReleased && !PoolLeaseId.HasValue
+        && (ProcessExitObserved || ProcessId <= 0);
 }
 
 internal enum EpgWorkerFinalizationState
@@ -6398,6 +6404,7 @@ internal sealed class ActiveEpgWorkerTask
     private int exitMonitorStarted;
     private int missingConvergenceMonitorStarted;
     private TunerLease? tunerLease;
+    private bool physicalLeaseReleased;
     private Action? deferredAdmissionRelease;
 
     public ActiveEpgWorkerTask(string key, string runId, int pass, string group, ushort tsId, string serviceName, DateTime startedAt)
@@ -6449,6 +6456,7 @@ internal sealed class ActiveEpgWorkerTask
             attemptGeneration++;
             generation = attemptGeneration;
             tunerLease = lease;
+            physicalLeaseReleased = false;
             processId = 0;
             processStartedAtUtc = null;
             processExecutablePath = string.Empty;
@@ -6506,7 +6514,8 @@ internal sealed class ActiveEpgWorkerTask
     {
         lock (gate)
         {
-            if (attemptGeneration != expectedAttemptGeneration || terminalReason != EpgWorkerTerminalReason.None) return false;
+            if (attemptGeneration != expectedAttemptGeneration || terminalReason != EpgWorkerTerminalReason.None
+                || CreateSnapshotUnsafe().PhysicalOwnershipCompleted) return false;
             externalFailureCycleId = cycleId ?? string.Empty;
             if (!processMissingReportedAtUtc.HasValue)
             {
@@ -6516,8 +6525,8 @@ internal sealed class ActiveEpgWorkerTask
                 // finalizes or removes the logical worker owner; retry/owner completion retains that authority.
                 missingConvergenceDeadlineUtc = processMissingReportedAtUtc.Value.AddSeconds(5);
             }
+            return externalFailure.TrySetResult(new EpgWorkerExternalSignal(EpgWorkerExternalSignalKind.ProcessMissing, cycleId ?? string.Empty));
         }
-        return externalFailure.TrySetResult(new EpgWorkerExternalSignal(EpgWorkerExternalSignalKind.ProcessMissing, cycleId ?? string.Empty));
     }
 
     public Task<EpgWorkerExternalSignal> WaitForExternalFailureAsync(long expectedAttemptGeneration, CancellationToken cancellationToken)
@@ -6661,6 +6670,7 @@ internal sealed class ActiveEpgWorkerTask
                 tunerLease = null;
             if (tunerLease is not null)
                 return false;
+            physicalLeaseReleased = true;
             releaseAdmission = deferredAdmissionRelease;
             deferredAdmissionRelease = null;
         }
@@ -6704,7 +6714,8 @@ internal sealed class ActiveEpgWorkerTask
             externalFailureCycleId, processMissingReportedAtUtc, missingConvergenceDeadlineUtc,
             processExitObserved, ownerTaskCompleted, finalizationState, finalizerOwner,
             tunerLease?.Name ?? string.Empty, tunerLease?.Did ?? string.Empty, tunerLease?.BonDriverFileName ?? string.Empty,
-            tunerLease?.PoolLeaseId, tunerLease?.OccupancyGeneration ?? 0, tunerLease?.IsCurrent == true);
+            tunerLease?.PoolLeaseId, tunerLease?.OccupancyGeneration ?? 0, tunerLease?.IsCurrent == true)
+        { PhysicalLeaseReleased = physicalLeaseReleased };
 }
 
 

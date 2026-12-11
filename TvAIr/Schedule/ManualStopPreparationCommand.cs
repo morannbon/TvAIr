@@ -17,7 +17,6 @@ public sealed class ManualStopPreparationCommand : ReservationTopologyCommand
         => new(id) { _includeOccurrencePolicy = true };
     internal IReadOnlyList<RecordingSession> SiblingStops { get; set; } = Array.Empty<RecordingSession>();
     internal Reservation? PolicySnapshot { get; set; }
-    internal int PostEndMarginSeconds { get; set; }
     internal int SiblingScheduledCancelled => Result?.CancelledSiblings.Count ?? 0;
     internal void PrepareOccurrencePolicy(ReservationScheduler scheduler)
     {
@@ -36,7 +35,7 @@ public sealed class ManualStopPreparationCommand : ReservationTopologyCommand
     {
         if (Result is not null) return;
         if (_includeOccurrencePolicy)
-            store.TryPrepareManualStopAtomicCas(_predecessorId, PolicySnapshot!, PostEndMarginSeconds,
+            store.TryPrepareManualStopAtomicCas(_predecessorId, PolicySnapshot!,
                 out _, committed => Result = committed);
         else
             store.TryDetachUserChainSuccessorsForManualStopAtomicCas(_predecessorId, out _,

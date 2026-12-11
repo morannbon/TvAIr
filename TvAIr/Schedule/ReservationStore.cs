@@ -121,14 +121,19 @@ public sealed record ReservationLifecycleTransitionResult(
     ReservationStatus? CurrentStatus,
     long PreviousDataVersion,
     long CurrentDataVersion,
-    Reservation? Reservation);
+    Reservation? Reservation)
+{
+    internal ExecutionLaunchClaim? ExecutionLaunchClaim { get; init; }
+}
 
 /// <summary>
 /// 予約・キーワードルール・プログラム予約ルールのDB操作。
 /// </summary>
-public sealed class ReservationStore
+public sealed partial class ReservationStore
 {
     private readonly Database db;
+    private readonly ReservationCommandJournal commandJournal;
+    private readonly ReservationExecutionJournal executionJournal;
     internal LabWithdrawalJournal LabOpenWithdrawalJournal() => new(db);
     private readonly LogRepository log;
     private readonly ChainRuntimeSnapshotRegistry chainSessionRegistry;
@@ -179,15 +184,30 @@ public sealed class ReservationStore
     /// <summary>時間追従の変化検出閾値（秒）。この秒数以上ずれていれば更新対象とみなす。</summary>
     private const int TimeFollowThresholdSeconds = 30;
 
-    public ReservationStore(Database db, LogRepository log, ChainRuntimeSnapshotRegistry chainSessionRegistry, ChannelServiceAccessPolicy serviceAccess, ReservationMutationJournal mutationJournal, NormalEpgWaveOccupation normalEpgWaveOccupation)
+    private readonly RecordingResultStore recordingResults;
+
+    public ReservationStore(Database db, LogRepository log, ChainRuntimeSnapshotRegistry chainSessionRegistry,
+        ChannelServiceAccessPolicy serviceAccess, ReservationMutationJournal mutationJournal,
+        NormalEpgWaveOccupation normalEpgWaveOccupation, RecordingResultStore recordingResults)
     {
         this.db = db;
+        this.recordingResults = recordingResults;
+        commandJournal = new ReservationCommandJournal(db);
+        executionJournal = new ReservationExecutionJournal(db);
         this.log = log;
         this.chainSessionRegistry = chainSessionRegistry;
         this.serviceAccess = serviceAccess;
         this.mutationJournal = mutationJournal;
         this.normalEpgWaveOccupation = normalEpgWaveOccupation;
     }
+
+    public bool IsUnrecordedCancellation(Reservation reservation)
+        => ReservationLifecycleContract.IsCancelledWithoutRecordingTimes(reservation)
+            && !recordingResults.HasResultOrUnavailable($"R{reservation.Id}");
+
+    public bool IsVisibleReservation(Reservation reservation)
+        => !ReservationLifecycleContract.IsCancelledWithoutRecordingTimes(reservation)
+            || recordingResults.HasKnownResult($"R{reservation.Id}");
 
     private static string SafeTuner(string? tuner)
         => string.IsNullOrWhiteSpace(tuner) ? "-" : tuner.Trim();
@@ -370,10 +390,12 @@ public sealed class ReservationStore
     /// SQLiteに保存された業務状態をRuntime表示投影なしで取得する。
     /// Lifecycle CAS・録画owner attach・回復処理専用。UI/API表示にはGetByIdを使用する。
     /// </summary>
-    private Reservation? GetByIdPersisted(int id)
+    private Reservation? GetByIdPersisted(int id, SqliteConnection? connection=null, SqliteTransaction? transaction=null)
     {
-        using var con = db.Open();
+        using var owned = connection is null ? db.Open() : null;
+        var con = connection ?? owned!;
         using var cmd = con.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = """
             SELECT id, network_id, transport_stream_id, service_id, event_id,
                    title, start_time, end_time, status, source, created_at, updated_at,
@@ -1672,7 +1694,7 @@ public sealed class ReservationStore
     /// Active parent duplicate detection and INSERT are performed under one immediate SQLite transaction.
     /// HTTP retries, plugin retries and Immediate button repetition therefore converge on one reservation id.
     /// </summary>
-    public AddOrGetActiveParentResult AddOrGetActiveParent(Reservation r, ReservationRecordingOptions? recordingOptions = null)
+    public AddOrGetActiveParentResult AddOrGetActiveParent(Reservation r, ReservationRecordingOptions? recordingOptions = null, string? keywordMatchEvidence = null)
     {
         r.Title = NormalizeReservationTitleForStorage(r.Title, r.ServiceName, r.Id);
         var key = ReservationDedupeKey(r);
@@ -1960,7 +1982,9 @@ public sealed class ReservationStore
         var added = GetById(newId) ?? throw new InvalidOperationException($"Inserted reservation R{newId} could not be reloaded.");
         log.Add("RESERVATION_AUDIT", "ADD_ATOMIC",
             $"service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} id=R{newId} status={r.Status} source={r.Source} enabled={r.IsEnabled} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} key={key} rule=release_contract");
-        mutationJournal.Record(ReservationMutationKind.Added, null, added);
+        mutationJournal.Record(ReservationMutationKind.Added, null, added,
+            r.Source == ReservationSource.Keyword && !string.IsNullOrWhiteSpace(keywordMatchEvidence)
+                ? new Dictionary<string, string?> { ["keywordMatchEvidence"] = keywordMatchEvidence } : null, Array.Empty<string>());
         return new AddOrGetActiveParentResult(newId, true, false, false, added);
     }
 
@@ -1977,12 +2001,24 @@ public sealed class ReservationStore
 
     public int Add(Reservation r)
     {
-        // release_contract: 予約入口の最終防衛。EPG DB 側で修復できたタイトルだけでなく、
-        // 既存DB/自動検索/番組表から来た途中汚染もここで切り落とす。
+        int newId;
+        using (var con = db.Open())
+            newId = InsertReservation(con, null, r);
+        log.Add("RESERVATION_AUDIT", "ADD",
+            $"service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} id=R{newId} status={r.Status} source={r.Source} enabled={r.IsEnabled} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} svcId={r.ServiceId} ch={r.ChannelArgument} tuner={SafeTuner(r.TunerName)} userChain={r.IsUserChain} chainPrev={(r.UserChainPreviousId.HasValue ? $"R{r.UserChainPreviousId.Value}" : "-")} chainRoot={(r.UserChainRootId.HasValue ? $"R{r.UserChainRootId.Value}" : "-")}");
+        var added = GetById(newId);
+        if (added is not null) mutationJournal.Record(ReservationMutationKind.Added, null, added);
+        return newId;
+    }
+
+    // The transaction owner commits all rows and ownership before publishing mutations.
+    // This primitive neither commits nor emits events. Normal Add uses the same INSERT.
+    internal static int InsertReservation(SqliteConnection con, SqliteTransaction? transaction, Reservation r)
+    {
         r.Title = NormalizeReservationTitleForStorage(r.Title, r.ServiceName, r.Id);
         var now = DateTime.Now.ToString("O");
-        using var con = db.Open();
         using var cmd = con.CreateCommand();
+        cmd.Transaction = transaction;
         cmd.CommandText = """
             INSERT INTO reservations
               (network_id, transport_stream_id, service_id, event_id,
@@ -2021,12 +2057,7 @@ public sealed class ReservationStore
         if (r.UserChainRootId.HasValue) cmd.Parameters.AddWithValue("$userChainRootId", r.UserChainRootId.Value); else cmd.Parameters.AddWithValue("$userChainRootId", DBNull.Value);
         AddReservationProvenanceParameters(cmd, r);
         cmd.Parameters.AddWithValue("$now",     now);
-        var newId = Convert.ToInt32(cmd.ExecuteScalar());
-        log.Add("RESERVATION_AUDIT", "ADD",
-            $"service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} id=R{newId} status={r.Status} source={r.Source} enabled={r.IsEnabled} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} svcId={r.ServiceId} ch={r.ChannelArgument} tuner={SafeTuner(r.TunerName)} userChain={r.IsUserChain} chainPrev={(r.UserChainPreviousId.HasValue ? $"R{r.UserChainPreviousId.Value}" : "-")} chainRoot={(r.UserChainRootId.HasValue ? $"R{r.UserChainRootId.Value}" : "-")}");
-        var added = GetById(newId);
-        if (added is not null) mutationJournal.Record(ReservationMutationKind.Added, null, added);
-        return newId;
+        return Convert.ToInt32(cmd.ExecuteScalar());
     }
 
 
@@ -2154,7 +2185,10 @@ public sealed class ReservationStore
     {
         var before = GetById(id);
         using var con = db.Open();
+        using var tx=con.BeginTransaction(deferred:false);
+        if(!executionJournal.MayRunLocally(con,tx,id))return false;
         using var cmd = con.CreateCommand();
+        cmd.Transaction=tx;
         cmd.CommandText = """
             UPDATE reservations
             SET status = 'failed',
@@ -2172,6 +2206,7 @@ public sealed class ReservationStore
         cmd.Parameters.AddWithValue("$now", now.ToString("O"));
         cmd.Parameters.AddWithValue("$dataVersion", expectedDataVersion);
         var affected = cmd.ExecuteNonQuery();
+        tx.Commit();
 
         log.Add("RESERVATION_AUDIT", "SKIP_CONFLICT_FINALIZE",
             $"service={TrimForAudit(before?.ServiceName)} title={TrimTitleForAudit(before?.Title)} rawTitleBlank={RawTitleBlankForAudit(before?.Title)} id=R{id} affected={affected} from={(before is null ? "<missing>" : before.Status.ToString())} to=Failed reason={reason} group={group} enabled={(before?.IsEnabled.ToString() ?? "-")} conflicted={(before?.IsConflicted.ToString() ?? "-")} start={(before is null ? "-" : before.StartTime.ToString("MM/dd HH:mm:ss"))} end={(before is null ? "-" : before.EndTime.ToString("MM/dd HH:mm:ss"))} tuner={SafeTuner(EffectiveTunerName(before))} rule=release_contract");
@@ -2205,11 +2240,42 @@ public sealed class ReservationStore
         bool requireEnabled = false)
         => TryTransitionLifecycleCore(id, expectedStatus, expectedDataVersion, nextStatus, requireEnabled, null, null);
 
+    private static bool TryWriteLifecycleStatusCas(SqliteConnection con,SqliteTransaction tx,int id,long expectedDataVersion,ReservationStatus expectedStatus,ReservationStatus nextStatus,bool requireEnabled,string? stopReceipt,DateTime now)
+    {
+        using var update=con.CreateCommand();update.Transaction=tx;
+            update.CommandText = requireEnabled
+                ? """
+                  UPDATE reservations
+                  SET status = $next, data_version = data_version + 1, updated_at = $now,
+                      chain_stop_receipt = CASE WHEN $stopReceipt IS NULL THEN chain_stop_receipt ELSE $stopReceipt END
+                  WHERE id = $id
+                    AND status = $expected
+                    AND data_version = $version
+                    AND is_enabled = 1;
+                  """
+                : """
+                  UPDATE reservations
+                  SET status = $next, data_version = data_version + 1, updated_at = $now,
+                      chain_stop_receipt = CASE WHEN $stopReceipt IS NULL THEN chain_stop_receipt ELSE $stopReceipt END
+                  WHERE id = $id
+                    AND status = $expected
+                    AND data_version = $version;
+                  """;
+            update.Parameters.AddWithValue("$stopReceipt", (object?)stopReceipt ?? DBNull.Value);
+            update.Parameters.AddWithValue("$next", nextStatus.ToString().ToLowerInvariant());
+            update.Parameters.AddWithValue("$expected", expectedStatus.ToString().ToLowerInvariant());
+            update.Parameters.AddWithValue("$version", expectedDataVersion);
+            update.Parameters.AddWithValue("$now", now.ToString("O"));
+            update.Parameters.AddWithValue("$id", id);
+        return update.ExecuteNonQuery()==1;
+    }
+
     private ReservationLifecycleTransitionResult TryTransitionLifecycleCore(
         int id, ReservationStatus expectedStatus, long expectedDataVersion,
         ReservationStatus nextStatus, bool requireEnabled,
         ContinuousChainFinalizationArtifact? stopArtifact,
-        Action<ReservationLifecycleTransitionResult>? recordCommitted)
+        Action<ReservationLifecycleTransitionResult>? recordCommitted,
+        int? executionPredecessorId = null)
     {
         using var con = db.Open();
         using var tx = con.BeginTransaction();
@@ -2258,6 +2324,16 @@ public sealed class ReservationStore
             return new(false, "disabled", id, before.Status, before.Status, before.DataVersion, before.DataVersion, before);
         }
 
+        ExecutionLaunchClaim? executionLaunchClaim=null;
+        if(expectedStatus==ReservationStatus.Scheduled&&nextStatus!=ReservationStatus.Starting&&!executionJournal.MayRunLocally(con,tx,id))
+            return new(false,"execution_owned_elsewhere_or_not_authorized",id,before.Status,before.Status,before.DataVersion,before.DataVersion,before);
+        if(expectedStatus==ReservationStatus.Scheduled&&nextStatus==ReservationStatus.Starting)
+        {
+            var denied=executionJournal.TryClaimStart(con,tx,before,executionPredecessorId,out executionLaunchClaim);
+            if(denied is not null){tx.Rollback();return new(false,denied,id,before.Status,before.Status,before.DataVersion,before.DataVersion,before);}
+        }
+        if(expectedStatus==ReservationStatus.Starting&&nextStatus is ReservationStatus.Scheduled or ReservationStatus.Failed or ReservationStatus.Cancelled)
+            executionJournal.FenceUnattemptedLaunch(con,tx,id);
         if (stopArtifact is not null && (expectedStatus != ReservationStatus.Recording
             || nextStatus != ReservationStatus.Stopping
             || !Path.IsPathFullyQualified(stopArtifact.OutputPath)
@@ -2278,45 +2354,17 @@ public sealed class ReservationStore
             stopArtifact.OutputPath, stopArtifact.ResultPath, stopArtifact.RuntimeStatsPath,
             stopArtifact.JobPath, stopArtifact.ControlPath
         });
-        using (var update = con.CreateCommand())
+        if(!TryWriteLifecycleStatusCas(con,tx,id,expectedDataVersion,expectedStatus,nextStatus,requireEnabled,stopReceipt,now))
         {
-            update.Transaction = tx;
-            update.CommandText = requireEnabled
-                ? """
-                  UPDATE reservations
-                  SET status = $next, data_version = data_version + 1, updated_at = $now,
-                      chain_stop_receipt = CASE WHEN $stopReceipt IS NULL THEN chain_stop_receipt ELSE $stopReceipt END
-                  WHERE id = $id
-                    AND status = $expected
-                    AND data_version = $version
-                    AND is_enabled = 1;
-                  """
-                : """
-                  UPDATE reservations
-                  SET status = $next, data_version = data_version + 1, updated_at = $now,
-                      chain_stop_receipt = CASE WHEN $stopReceipt IS NULL THEN chain_stop_receipt ELSE $stopReceipt END
-                  WHERE id = $id
-                    AND status = $expected
-                    AND data_version = $version;
-                  """;
-            update.Parameters.AddWithValue("$stopReceipt", (object?)stopReceipt ?? DBNull.Value);
-            update.Parameters.AddWithValue("$next", nextStatus.ToString().ToLowerInvariant());
-            update.Parameters.AddWithValue("$expected", expectedStatus.ToString().ToLowerInvariant());
-            update.Parameters.AddWithValue("$version", expectedDataVersion);
-            update.Parameters.AddWithValue("$now", now.ToString("O"));
-            update.Parameters.AddWithValue("$id", id);
-            if (update.ExecuteNonQuery() != 1)
-            {
-                tx.Rollback();
-                var latest = GetByIdPersisted(id);
-                return new(false, "compare_and_set_failed", id, before.Status, latest?.Status, before.DataVersion, latest?.DataVersion ?? before.DataVersion, latest);
-            }
+            tx.Rollback();
+            var latest=GetByIdPersisted(id);
+            return new(false,"compare_and_set_failed",id,before.Status,latest?.Status,before.DataVersion,latest?.DataVersion??before.DataVersion,latest);
         }
-
         tx.Commit();
         var after = GetByIdPersisted(id);
         var committed = new ReservationLifecycleTransitionResult(true, "applied", id, expectedStatus,
-            after?.Status ?? nextStatus, expectedDataVersion, after?.DataVersion ?? expectedDataVersion + 1, after);
+            after?.Status ?? nextStatus, expectedDataVersion, after?.DataVersion ?? expectedDataVersion + 1, after)
+            { ExecutionLaunchClaim=executionLaunchClaim };
         recordCommitted?.Invoke(committed);
         LogStartingDataVersionMutation(
             $"TryTransitionLifecycle:{expectedStatus}->{nextStatus}",
@@ -2697,6 +2745,8 @@ WHERE id = $id
             return new(false, "data_version_mismatch", id, before.Status, before.Status, before.DataVersion, before.DataVersion, before);
         }
 
+        var executionDenied=executionJournal.ConfirmStarted(con,tx,id);
+        if(executionDenied is not null){tx.Rollback();return new(false,executionDenied,id,before.Status,before.Status,before.DataVersion,before.DataVersion,before);}
         var actual = actualTunerName ?? string.Empty;
         var now = DateTime.Now;
         var effectiveRecordingStartedAt = recordingStartedAt ?? now;
@@ -3916,7 +3966,8 @@ WHERE id = $id
             }
 
             var hasDownstream = subtree.Any(x => x.UserChainPreviousId == directChild.Id);
-            if (directChildren.Count == 1 && previousExists)
+            if (directChildren.Count == 1 && previousExists
+                && ChainReservationEligibilityContract.IsSameServiceAndAdjacent(working[previousId!.Value], directChild))
             {
                 if (!ExecuteTopologyCas(directChild, directChild.IsUserChain, previousId, directChild.UserChainRootId))
                 {
@@ -4030,9 +4081,25 @@ WHERE id = $id
             select.Parameters.AddWithValue("$cutoff", cutoff.Value.ToString("O"));
             eligible = new HashSet<int>();
             using (var reader = select.ExecuteReader()) while (reader.Read()) eligible.Add(reader.GetInt32(0));
+            // Use the same decoded lifecycle classification as cancellation and visibility.
+            // SQL storage represents an absent recording timestamp as an empty string.
+            var unrecorded = initial.Values.Where(IsUnrecordedCancellation)
+                .Select(r => r.Id).ToHashSet();
+            eligible.UnionWith(unrecorded);
+            using (var references = con.CreateCommand())
+            {
+                references.Transaction = tx;
+                references.CommandText = """
+                    SELECT reservation_id FROM reservation_execution_bindings
+                    UNION SELECT recovery_parent_reservation_id FROM reservations WHERE recovery_parent_reservation_id IS NOT NULL;
+                    """;
+                using var reader = references.ExecuteReader();
+                while (reader.Read())
+                    if (unrecorded.Contains(reader.GetInt32(0))) eligible.Remove(reader.GetInt32(0));
+            }
             var blocked = new HashSet<int>(protectedIds ?? new HashSet<int>());
             foreach (var row in initial.Values)
-                if (row.Status is ReservationStatus.Starting or ReservationStatus.Recording || HasOpenRecordingRuntime(row))
+                if (ReservationLifecycleContract.IsRuntimeOwned(row.Status) || HasOpenRecordingRuntime(row))
                     blocked.Add(row.Id);
             bool changed;
             do
@@ -4174,16 +4241,16 @@ WHERE id = $id
         int predecessorId,
         out IReadOnlyList<Reservation> detachedSuccessors,
         Action<ManualStopChainDetachResult>? recordOutcome)
-        => TryPrepareManualStopCore(predecessorId, null, 0, out detachedSuccessors, recordOutcome);
+        => TryPrepareManualStopCore(predecessorId, null, out detachedSuccessors, recordOutcome);
 
     internal bool TryPrepareManualStopAtomicCas(int predecessorId, Reservation expected,
-        int postEndMarginSeconds, out IReadOnlyList<Reservation> detachedSuccessors,
+        out IReadOnlyList<Reservation> detachedSuccessors,
         Action<ManualStopChainDetachResult> recordOutcome)
         => TryPrepareManualStopCore(predecessorId, expected ?? throw new ArgumentNullException(nameof(expected)),
-            postEndMarginSeconds, out detachedSuccessors, recordOutcome);
+            out detachedSuccessors, recordOutcome);
 
     private bool TryPrepareManualStopCore(int predecessorId, Reservation? expected,
-        int postEndMarginSeconds, out IReadOnlyList<Reservation> detachedSuccessors,
+        out IReadOnlyList<Reservation> detachedSuccessors,
         Action<ManualStopChainDetachResult>? recordOutcome)
     {
         detachedSuccessors = Array.Empty<Reservation>();
@@ -4194,7 +4261,6 @@ WHERE id = $id
         var now = DateTime.Now;
         var nowText = now.ToString("O");
         var siblingChanges = new List<(Reservation Before, Reservation After)>();
-        DateTime suppressUntil = default;
         if (expected is not null)
         {
             if (predecessor is null || predecessor.Id != expected.Id
@@ -4209,9 +4275,6 @@ WHERE id = $id
                 recordOutcome?.Invoke(new(false, "stop_policy_snapshot_changed", predecessorId, detachedSuccessors));
                 return false;
             }
-            suppressUntil = predecessor.EndTime.AddSeconds(Math.Max(0, postEndMarginSeconds));
-            if (suppressUntil < now) suppressUntil = predecessor.EndTime;
-            AddManualStoppedOccurrence(con, tx, predecessor, suppressUntil, "recording_stop", false);
             foreach (var sibling in observed.Where(r => r.Id != predecessorId && r.Status == ReservationStatus.Scheduled
                 && ManualStopOccurrencePolicy.IsSameOccurrence(predecessor, r)).ToArray())
             {
@@ -4395,8 +4458,6 @@ WHERE id = $id
             }
             catch (Exception ex) { notificationFailure ??= ex; }
         }
-        if (expected is not null && predecessor?.Source != ReservationSource.Epg)
-            LogManualStoppedOccurrence(predecessor!, suppressUntil, "recording_stop");
         foreach (var before in targets.Values.OrderBy(x => x.StartTime).ThenBy(x => x.Id))
         {
             var after = changedAfter.First(x => x.Id == before.Id);
@@ -4553,11 +4614,66 @@ WHERE id = $id
     }
 
 
+    private HashSet<int> UnregisterUnrecordedCancellations(SqliteConnection con, SqliteTransaction tx,
+        IReadOnlyCollection<Reservation> selected, IReadOnlySet<int>? protectedIds,
+        out IReadOnlyList<(Reservation Before, Reservation After)> repairs)
+    {
+        var initial = ReadTerminalDeletionRows(con, tx).ToDictionary(r => r.Id);
+        var working = new Dictionary<int, Reservation>(initial);
+        var children = BuildTerminalDeletionChildren(working);
+        var blocked = new HashSet<int>(protectedIds ?? new HashSet<int>());
+        foreach (var row in initial.Values)
+            if (ReservationLifecycleContract.IsRuntimeOwned(row.Status) || HasOpenRecordingRuntime(row))
+                blocked.Add(row.Id);
+        bool changed;
+        do
+        {
+            changed = false;
+            foreach (var row in initial.Values)
+            {
+                if (blocked.Contains(row.Id)
+                    || !(row.UserChainPreviousId is int previous && blocked.Contains(previous))
+                        && !(row.UserChainRootId is int root && blocked.Contains(root))) continue;
+                changed |= blocked.Add(row.Id);
+            }
+            foreach (var row in initial.Values.Where(r => blocked.Contains(r.Id)))
+            {
+                if (row.UserChainPreviousId is int previous) changed |= blocked.Add(previous);
+                if (row.UserChainRootId is int root) changed |= blocked.Add(root);
+            }
+        } while (changed);
+
+        var removed = new HashSet<int>();
+        foreach (var selectedRow in selected.Where(r => r.Status == ReservationStatus.Scheduled)
+            .OrderByDescending(r => r.StartTime).ThenByDescending(r => r.Id))
+        {
+            if (!working.TryGetValue(selectedRow.Id, out var row)
+                || !IsUnrecordedCancellation(row) || blocked.Contains(row.Id)) continue;
+            using var references = con.CreateCommand();
+            references.Transaction = tx;
+            references.CommandText = """
+                SELECT EXISTS(SELECT 1 FROM reservation_execution_bindings WHERE reservation_id=$id)
+                    OR EXISTS(SELECT 1 FROM reservations WHERE recovery_parent_reservation_id=$id);
+                """;
+            references.Parameters.AddWithValue("$id", row.Id);
+            if (Convert.ToInt32(references.ExecuteScalar()) != 0) continue;
+            if (!TryDeleteTerminalReservationInTransaction(row, working, children, con, tx))
+                throw new InvalidOperationException("Cancellation unregister compare-and-set failed.");
+            removed.Add(row.Id);
+        }
+        repairs = ChangedTerminalDeletionRows(initial, working)
+            .Select(r => (initial[r.Id], r)).ToArray();
+        return removed;
+    }
+
     private bool TryCancelReservationsAtomicCasCore(IReadOnlyCollection<Reservation> snapshots,
         IReadOnlyDictionary<string, string?>? mutationMetadata, out IReadOnlyList<Reservation> cancelled,
         int? requestedId, Action<ReservationCancellationResult>? recordCommitted,
         bool automaticSingle = false, IReadOnlySet<int>? protectedIds = null,
-        Action<SqliteConnection, SqliteTransaction>? labBeforeCommit = null, IReadOnlySet<int>? labExpectedAffectedIds = null, string? labOperation = null)
+        Action<SqliteConnection, SqliteTransaction>? labBeforeCommit = null, IReadOnlySet<int>? labExpectedAffectedIds = null, string? labOperation = null,
+        Action<SqliteConnection, SqliteTransaction>? commitTransition = null,
+        Action<SqliteConnection, SqliteTransaction>? prepareTransition = null,
+        Func<SqliteConnection,SqliteTransaction,int,bool>? authorizeConfirmedCancellation = null)
     {
         cancelled = Array.Empty<Reservation>();
         var targets = snapshots
@@ -4576,6 +4692,7 @@ WHERE id = $id
 
         using var con = db.Open();
         using var tx = con.BeginTransaction(System.Data.IsolationLevel.Serializable);
+        prepareTransition?.Invoke(con,tx);
         if (requestedId.HasValue)
         {
             var currentScope = GetUserChainCancelTargets(con, tx, requestedId.Value, automaticSingle).OrderBy(r => r.Id).ToArray();
@@ -4589,6 +4706,8 @@ WHERE id = $id
         IReadOnlyList<Reservation> repaired = Array.Empty<Reservation>();
         if (automaticSingle && !TryPrepareAutomaticCancellationRepair(con, tx, requestedId, targets, protectedIds,
             out repairInitial, out repaired)) return false;
+        if(targets.Concat(repaired).Any(r=>!executionJournal.AllowsLocalCancellation(con,tx,r.Id)
+            &&!(authorizeConfirmedCancellation?.Invoke(con,tx,r.Id)??false)))return false;
         if (labExpectedAffectedIds is not null && (!automaticSingle
             || !labExpectedAffectedIds.SetEquals(targets.Select(r=>r.Id).Concat(repaired.Select(r=>r.Id))))) return false;
         var nowText = DateTime.Now.ToString("O");
@@ -4624,8 +4743,6 @@ WHERE id = $id
         var childCount = 0;
         if (requestedId.HasValue)
         {
-            foreach (var target in targets.Where(r => r.Source == ReservationSource.Keyword && r.Status == ReservationStatus.Scheduled))
-                AddKeywordSuppression(con, tx, target, "reservation_cancel_once", emitLog: false);
             childCount = CancelScheduledPreRecordEpgChildrenForParents(con, tx, targets.Select(r => r.Id));
         }
         var afterList = targets.Select(r =>
@@ -4643,6 +4760,11 @@ WHERE id = $id
                 targets.Count>1||repaired.Count>0||targets.Any(r=>r.IsUserChain||r.UserChainPreviousId.HasValue||r.UserChainRootId.HasValue),childCount));
         }
         labBeforeCommit?.Invoke(con, tx); // Isolated combined lab only.
+        commitTransition?.Invoke(con, tx);
+        IReadOnlyList<(Reservation Before, Reservation After)> unregisterRepairs = Array.Empty<(Reservation, Reservation)>();
+        var unregistered = labOperation is null
+            ? UnregisterUnrecordedCancellations(con, tx, targets, protectedIds, out unregisterRepairs)
+            : new HashSet<int>();
         tx.Commit();
         cancelled = afterList;
         if (requestedId.HasValue)
@@ -4660,6 +4782,20 @@ WHERE id = $id
             }
             catch (Exception ex) { notificationFailure ??= ex; }
         }
+        foreach (var change in unregisterRepairs)
+        {
+            try
+            {
+                mutationJournal.Record(ReservationMutationKind.Updated, change.Before, change.After, mutationMetadata,
+                    nameof(Reservation.IsUserChain), nameof(Reservation.UserChainPreviousId),
+                    nameof(Reservation.UserChainRootId), nameof(Reservation.DataVersion));
+            }
+            catch (Exception ex)
+            {
+                if (!automaticSingle) throw;
+                notificationFailure ??= ex;
+            }
+        }
         foreach (var before in targets)
         {
             var after = afterList.FirstOrDefault(x => x.Id == before.Id);
@@ -4673,7 +4809,8 @@ WHERE id = $id
                 nameof(Reservation.DataVersion));
             try
             {
-                mutationJournal.Record(ReservationMutationKind.Updated, before, after, mutationMetadata,
+                mutationJournal.Record(unregistered.Contains(before.Id) ? ReservationMutationKind.Removed : ReservationMutationKind.Updated,
+                    before, unregistered.Contains(before.Id) ? null : after, mutationMetadata,
                     nameof(Reservation.Status), nameof(Reservation.IsConflicted), nameof(Reservation.DataVersion));
             }
             catch (Exception ex)
@@ -4903,13 +5040,6 @@ WHERE id = $id
             nameof(Reservation.IsEnabled),
             nameof(Reservation.DataVersion));
 
-        if (before.Source == ReservationSource.Keyword)
-        {
-            if (!enabled)
-                AddKeywordSuppressionForUserDisabled(before, "enabled_toggle_off");
-            else
-                RemoveKeywordSuppressionForUserEnabled(before, "enabled_toggle_on");
-        }
 
         log.Add("RESERVATION_AUDIT", "ENABLED_FLAG",
             $"service={TrimForAudit(before.ServiceName)} title={TrimTitleForAudit(before.Title)} rawTitleBlank={RawTitleBlankForAudit(before.Title)} id=R{id} changed=True from={before.IsEnabled} to={enabled} dataVersion={before.DataVersion}->{after?.DataVersion ?? before.DataVersion + 1} status={before.Status} conflicted={before.IsConflicted} start={before.StartTime:MM/dd HH:mm:ss} end={before.EndTime:MM/dd HH:mm:ss} userChain={before.IsUserChain} chainPrev={(before.UserChainPreviousId.HasValue ? $"R{before.UserChainPreviousId.Value}" : "-")} rule=release_contract");
@@ -4928,10 +5058,10 @@ WHERE id = $id
     public int ExpirePastScheduledReservations()
     {
         var now = DateTime.Now;
-        var candidates = GetAll()
+        var candidates = ForLocalExecution(GetAll()
             .Where(r => r.Status == ReservationStatus.Scheduled && r.Source != ReservationSource.Epg && !r.RecordingStartedAt.HasValue && r.EndTime < now)
             .OrderBy(r => r.EndTime)
-            .ToList();
+            .ToList());
 
         // EXPIRED_SCHEDULED_VERSION_CAS_INVARIANT:
         // 期限切れ判定後に開始・編集された予約を古い巡回結果で取消へ落とさない。
@@ -4941,6 +5071,7 @@ WHERE id = $id
         var affected = 0;
         foreach (var r in candidates)
         {
+            if(!executionJournal.MayRunLocally(con,tx,r.Id))continue;
             log.Add("RESERVATION_AUDIT", "EXPIRE_CANDIDATE",
                 $"service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} id=R{r.Id} status={r.Status} source={r.Source} enabled={r.IsEnabled} conflicted={r.IsConflicted} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} tuner={SafeTuner(r.TunerName)} userChain={r.IsUserChain} chainPrev={(r.UserChainPreviousId.HasValue ? $"R{r.UserChainPreviousId.Value}" : "-")} reason=end_time_past_without_recording rule=release_contract");
 
@@ -6059,6 +6190,8 @@ WHERE id = $id
             var bytes = Encoding.UTF8.GetBytes(string.Join("|", values) + "\n");
             hash.AppendData(bytes);
         }
+        reader.Close();
+        executionJournal.AppendAllocationOwnershipSnapshot(con,transaction,hash);
         return new AllocationSnapshotToken(count, Convert.ToHexString(hash.GetHashAndReset()));
     }
 
@@ -6084,7 +6217,7 @@ WHERE id = $id
             AllocationSnapshotToken expectedReservationSnapshot,
             long expectedAllocationGeneration,
             Tuner.TunerPool? tunerPool,
-            long expectedTunerSnapshotVersion)
+            long expectedTunerSnapshotVersion, IncomingAllocationCommit? incoming = null)
     {
         (bool Applied, long AllocationGeneration, string Reason, IReadOnlyList<(int Id, string ServiceName, string Title, bool Conflicted)> Changes, IReadOnlyList<AllocationCommittedRowChange> RowChanges) CommitCore()
         {
@@ -6109,7 +6242,8 @@ WHERE id = $id
             // FinalConflictPlanに実差分がない場合、予約行もallocation generationも変更しない。
             // generationは実際にTunerNameまたはIsConflictedをcommitした世代であり、監査巡回回数ではない。
             // updates=0の巡回で世代だけを進める旧動作へ戻してはならない。
-            if (updates.Count == 0)
+            if(incoming is not null&&!incoming.Stage(this,con,tx)){tx.Rollback();return (false,currentGeneration,"incoming_identity_changed",[],[]);}
+            if (updates.Count == 0 && incoming is null)
             {
                 tx.Commit();
                 return (true, currentGeneration, "no_changes", Array.Empty<(int, string, string, bool)>(), Array.Empty<AllocationCommittedRowChange>());
@@ -6174,6 +6308,7 @@ WHERE id = $id
                 }
             }
 
+            incoming?.Bind(this,con,tx);
             tx.Commit();
             return (true, expectedAllocationGeneration + 1, "applied", changes, rowChanges);
         }
@@ -6203,9 +6338,23 @@ WHERE id = $id
         bool continuousChainPlanning, bool configuredChainFeatureEnabled, int postEndMarginSeconds,
         Tuner.TunerPool? tunerPool,
         int preStartMarginSeconds, IReadOnlySet<int> activeSharedCaptureRootIds)
+        => EvaluateAllocationCore(tunerProfiles, laterProgramPriority, continuousChainPlanning,
+            configuredChainFeatureEnabled, postEndMarginSeconds, tunerPool,
+            preStartMarginSeconds, activeSharedCaptureRootIds, null);
+
+    private ReservationAllocationEvaluationResult EvaluateAllocationCore(
+        IReadOnlyList<Core.TunerProfile> tunerProfiles, bool laterProgramPriority,
+        bool continuousChainPlanning, bool configuredChainFeatureEnabled, int postEndMarginSeconds,
+        Tuner.TunerPool? tunerPool,
+        int preStartMarginSeconds, IReadOnlySet<int> activeSharedCaptureRootIds,
+        AllocationAdmissionProbe? admission)
     {
         var reservationSnapshot = ReadAllocationSnapshotToken();
         var allocationGenerationBefore = ReadAllocationGeneration();
+        if(admission is not null&&(!admission.MatchesSnapshot(reservationSnapshot)
+            ||(admission.RequiresIdentityCheck&&!admission.MatchesIdentityHighWater(ReadAllocationIdentityHighWater()))))
+            return new ReservationAllocationEvaluationResult([],[],allocationGenerationBefore,true,
+                "admission_snapshot_changed",reservationSnapshot.Hash,tunerPool?.SnapshotVersion??0L);
         var tunerSlots = tunerPool?.GetStatus();
         var tunerSnapshotVersion = tunerSlots is { Count: > 0 }
             ? tunerSlots[0].SnapshotVersion
@@ -6268,6 +6417,11 @@ WHERE id = $id
 
         // 評価対象：scheduledのユーザー予約のみ
         var allScheduled = GetByStatus(ReservationStatus.Scheduled).ToList();
+        if (admission is not null && !admission.Prepare(allScheduled))
+            return new ReservationAllocationEvaluationResult([], [], allocationGenerationBefore, admission.HasIncoming,
+                "admission_reservation_changed", reservationSnapshot.Hash, tunerSnapshotVersion);
+        // Accepted receivers reserve their slot before launch authorization; remote sources do not occupy a local slot.
+        allScheduled=ForLocalAllocation(allScheduled).ToList();
         // SERVICE_ACCESS_ALLOCATION_SINGLE_SOURCE:
         // .ch2/ChSet の現在状態は予約ユーザー意図(IsEnabled)やTuner競合(IsConflicted)とは別責務。
         // 永続予約は削除/自動無効化せず保持し、共通サービス操作可否snapshotでOperationalな予約だけを
@@ -6285,7 +6439,6 @@ WHERE id = $id
             .Where(r => r.Status == ReservationStatus.Scheduled)
             .Where(r => r.Source != ReservationSource.Epg)
             .Where(r => r.IsEnabled)
-            .Where(r => !IsManualStoppedOccurrenceSuppressed(r))
             .ToList();
         var serviceUnavailableScheduled = scheduledCandidates
             .Where(r => !serviceAccessSnapshot.IsOperationalForRecording(r, recordingTunerProfiles))
@@ -6294,7 +6447,7 @@ WHERE id = $id
             .Where(r => serviceAccessSnapshot.IsOperationalForRecording(r, recordingTunerProfiles))
             .ToList();
 
-        if (serviceUnavailableScheduled.Count > 0)
+        if (serviceUnavailableScheduled.Count > 0 && admission is null)
         {
             var byReason = serviceUnavailableScheduled
                 .GroupBy(r => serviceAccessSnapshot.GetRejectReason(r))
@@ -6349,6 +6502,10 @@ WHERE id = $id
         var allChainReservationsById = GetAll()
             .Where(r => r.Source != ReservationSource.Epg)
             .ToDictionary(r => r.Id);
+        if(admission is not null&&!admission.AddIncomingToChainGraph(allChainReservationsById))
+            return new ReservationAllocationEvaluationResult([],[],allocationGenerationBefore,true,
+                "admission_snapshot_changed",reservationSnapshot.Hash,tunerSnapshotVersion);
+        admission?.ApplyEnabledIntent(allChainReservationsById.Values);
         var chainPredecessors = continuousChainPlanning
             ? ChainReservationEligibilityContract.ProjectPersistedPredecessors(
                 allChainReservationsById, operationalOnly: true,
@@ -6503,7 +6660,7 @@ WHERE id = $id
             .GroupBy(ResolveStoredChainRootId))
         {
             var rootId = chainGroup.Key;
-            var rootReservation = GetById(rootId) ?? chainGroup.OrderBy(x => x.StartTime).ThenBy(x => x.Id).First();
+            var rootReservation = admission?.FindIncoming(rootId) ?? GetById(rootId) ?? chainGroup.OrderBy(x => x.StartTime).ThenBy(x => x.Id).First();
             var plannedTunerPreference = ToRoleBindingTunerName(EffectiveTunerName(rootReservation), ResolveGroup(rootReservation));
             if (string.IsNullOrWhiteSpace(plannedTunerPreference) || plannedTunerPreference == "-")
             {
@@ -6529,7 +6686,7 @@ WHERE id = $id
 
         foreach (var locked in userChainLockedTunerById.OrderBy(x => x.Key))
         {
-            var lockedReservation = scheduledById.TryGetValue(locked.Key, out var lr) ? lr : GetById(locked.Key);
+            var lockedReservation = scheduledById.TryGetValue(locked.Key, out var lr) ? lr : admission?.FindIncoming(locked.Key) ?? GetById(locked.Key);
             if (lockedReservation != null)
                 AddTunerAllocationDebugTrace(debugTrace!, recordingTunerProfiles, "CHAIN_GROUP_LOCK_REBUILD", lockedReservation, $"id=R{locked.Key} lockTuner={locked.Value} source=db_tuner_before_reallocation");
         }
@@ -7877,6 +8034,31 @@ WHERE id = $id
                 $"chainRoot=R{resolvedSlot.Key} resolvedPlanTuner={resolvedSlot.Value} members=[{string.Join(',', slotMembers.Select(x => $"R{x.Id}"))}] action=commit_root_plan_and_member_projection_once topology=preserved rule=chain_tuner_plan_single_source_contract");
         }
 
+        if (admission is not null)
+        {
+            bool IsCurrent()
+            {
+                using var connection = db.Open();
+                using var transaction = connection.BeginTransaction();
+                return ReadAllocationSnapshotToken(connection, transaction) == reservationSnapshot
+                    && ReadAllocationGeneration(connection, transaction) == allocationGenerationBefore
+                    && (!admission.RequiresIdentityCheck||admission.MatchesIdentityHighWater(ReadAllocationIdentityHighWater(connection,transaction)));
+            }
+            bool current = tunerPool is null ? IsCurrent()
+                : tunerPool.TryExecuteAtSnapshotVersion(tunerSnapshotVersion, IsCurrent, out var unchanged) && unchanged;
+            if (current) admission.Complete(allScheduled, scheduledIds, updates);
+            if(current&&admission.CanAdmit&&admission.Commit is { } incoming){
+                var accepted=TryCommitAllocationPlan(updates,reservationSnapshot,allocationGenerationBefore,tunerPool,tunerSnapshotVersion,incoming);
+                incoming.Applied=accepted.Applied;incoming.AllocationGeneration=accepted.AllocationGeneration;
+                var addedIds=incoming.Rows.Select(r=>r.Id).ToHashSet();
+                incoming.OtherRowChanges=accepted.RowChanges.Where(r=>!addedIds.Contains(r.Id)).ToArray();
+                return new([],accepted.RowChanges,accepted.AllocationGeneration,!accepted.Applied,accepted.Reason,reservationSnapshot.Hash,tunerSnapshotVersion);
+            }
+            return new ReservationAllocationEvaluationResult([], [], allocationGenerationBefore,
+                !current, current ? "admission_preview" : "admission_snapshot_changed",
+                reservationSnapshot.Hash, tunerSnapshotVersion);
+        }
+
         var commit = TryCommitAllocationPlan(
             updates,
             reservationSnapshot,
@@ -8395,246 +8577,6 @@ WHERE id = $id
         return Convert.ToInt32(cmd.ExecuteScalar()) > 0;
     }
 
-
-    // ─── 録画停止後の同一発生回再録画抑止 ─────────────────────────────
-
-    /// <summary>
-    /// ユーザーが録画停止した発生回を、番組終了後まで自動経路から再生成・再開始しないために記録する。
-    /// 予約IDではなく発生回キーで保持するが、ユーザーの新しい明示予約はSource判定で常に優先する。
-    /// </summary>
-    public void AddManualStoppedOccurrence(Reservation r, DateTime expiresAt, string reason)
-    {
-        if (r.Source == ReservationSource.Epg) return;
-        using var con = db.Open();
-        AddManualStoppedOccurrence(con, null, r, expiresAt, reason, true);
-    }
-
-    private void AddManualStoppedOccurrence(SqliteConnection con, SqliteTransaction? tx,
-        Reservation r, DateTime expiresAt, string reason, bool emitLog)
-    {
-        if (r.Source == ReservationSource.Epg)
-            return;
-
-        using var cmd = con.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT OR REPLACE INTO manual_stopped_occurrences
-              (network_id, transport_stream_id, service_id, event_id, start_time, end_time, title_hash,
-               stopped_source, source_rule_id, reservation_id, expires_at, created_at)
-            VALUES
-              ($nid, $tsid, $sid, $eventId, $start, $end, $hash,
-               $source, $rule, $reservationId, $expires, $created);
-            """;
-        cmd.Parameters.AddWithValue("$nid", r.NetworkId);
-        cmd.Parameters.AddWithValue("$tsid", r.TransportStreamId);
-        cmd.Parameters.AddWithValue("$sid", r.ServiceId);
-        cmd.Parameters.AddWithValue("$eventId", r.EventId);
-        cmd.Parameters.AddWithValue("$start", r.StartTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$end", r.EndTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$hash", BuildTitleHash(r.Title));
-        cmd.Parameters.AddWithValue("$source", r.Source.ToString().ToLowerInvariant());
-        if (r.SourceRuleId.HasValue) cmd.Parameters.AddWithValue("$rule", r.SourceRuleId.Value); else cmd.Parameters.AddWithValue("$rule", DBNull.Value);
-        cmd.Parameters.AddWithValue("$reservationId", r.Id);
-        cmd.Parameters.AddWithValue("$expires", expiresAt.ToString("O"));
-        cmd.Parameters.AddWithValue("$created", DateTime.Now.ToString("O"));
-        cmd.ExecuteNonQuery();
-
-        if (emitLog) LogManualStoppedOccurrence(r, expiresAt, reason);
-    }
-
-    private void LogManualStoppedOccurrence(Reservation r, DateTime expiresAt, string reason)
-    {
-        log.Add("MANUAL_STOP_OCCURRENCE", $"R{r.Id}",
-            $"result=REGISTER reason={reason} service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} source={r.Source} ruleId={(r.SourceRuleId?.ToString() ?? "-")} nid={r.NetworkId} tsid={r.TransportStreamId} sid={r.ServiceId} eventId={r.EventId} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} expires={expiresAt:MM/dd HH:mm:ss} scope=automatic_sources_only explicitSources=Manual,Immediate,KeywordSearch rule=release_contract");
-    }
-
-    public bool IsManualStoppedOccurrenceSuppressed(Reservation r)
-    {
-        // ユーザーが明示的に作成した予約は、過去の停止意思より新しい意思として必ず優先する。
-        // 抑止キー自体は番組終了まで保持し、自動生成経路（Keyword / Program）だけを止め続ける。
-        if (IsExplicitUserReservationSource(r.Source) || r.Source == ReservationSource.Epg)
-            return false;
-        return IsManualStoppedOccurrenceSuppressed(r.NetworkId, r.TransportStreamId, r.ServiceId, r.EventId, r.StartTime, r.EndTime, r.Title);
-    }
-
-    private static bool IsExplicitUserReservationSource(ReservationSource source)
-        => source is ReservationSource.Manual or ReservationSource.Immediate or ReservationSource.KeywordSearch;
-
-    public bool IsManualStoppedOccurrenceSuppressed(EpgEvent ev)
-        => IsManualStoppedOccurrenceSuppressed(ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.EventId, ev.Start, ev.End, ev.Title);
-
-    public bool IsManualStoppedOccurrenceSuppressed(ushort networkId, ushort tsId, ushort serviceId, ushort eventId, DateTime start, DateTime end, string? title)
-    {
-        using var con = db.Open();
-        using var cmd = con.CreateCommand();
-        cmd.CommandText = """
-            SELECT 1 FROM manual_stopped_occurrences
-            WHERE network_id = $nid
-              AND transport_stream_id = $tsid
-              AND service_id = $sid
-              AND expires_at >= $now
-              AND (
-                    ($eventId <> 0 AND event_id = $eventId)
-                 OR (($eventId = 0 OR event_id = 0)
-                     AND start_time < $end AND end_time > $start
-                     AND title_hash = $hash)
-              )
-            LIMIT 1;
-            """;
-        cmd.Parameters.AddWithValue("$nid", networkId);
-        cmd.Parameters.AddWithValue("$tsid", tsId);
-        cmd.Parameters.AddWithValue("$sid", serviceId);
-        cmd.Parameters.AddWithValue("$eventId", eventId);
-        cmd.Parameters.AddWithValue("$start", start.ToString("O"));
-        cmd.Parameters.AddWithValue("$end", end.ToString("O"));
-        cmd.Parameters.AddWithValue("$hash", BuildTitleHash(title));
-        cmd.Parameters.AddWithValue("$now", DateTime.Now.ToString("O"));
-        return cmd.ExecuteScalar() is not null;
-    }
-
-    public int PurgeExpiredManualStoppedOccurrences(DateTime? now = null)
-    {
-        var t = (now ?? DateTime.Now).ToString("O");
-        using var con = db.Open();
-        using var cmd = con.CreateCommand();
-        cmd.CommandText = "DELETE FROM manual_stopped_occurrences WHERE expires_at < $now;";
-        cmd.Parameters.AddWithValue("$now", t);
-        return cmd.ExecuteNonQuery();
-    }
-
-    // ─── 自動検索予約の今回限り取消抑止 ───────────────────────────────
-
-    /// <summary>
-    /// 自動検索予約をユーザーが「予約取消」した場合、その放送回だけ再自動予約を抑止する。
-    /// ルール自体は消さず、番組終了後に抑止キーを自動削除する。
-    /// </summary>
-    public void AddKeywordCancelOnce(Reservation r)
-    {
-        AddKeywordSuppression(r, "reservation_cancel_once", emitLog: false);
-    }
-
-    public void AddKeywordSuppressionForUserDisabled(Reservation r, string reason)
-    {
-        AddKeywordSuppression(r, reason, emitLog: true);
-    }
-
-    public void RemoveKeywordSuppressionForUserEnabled(Reservation r, string reason)
-    {
-        if (r.Source != ReservationSource.Keyword || !r.SourceRuleId.HasValue)
-            return;
-
-        using var con = db.Open();
-        using var cmd = con.CreateCommand();
-        cmd.CommandText = """
-            DELETE FROM keyword_cancel_once
-            WHERE rule_id = $rule
-              AND network_id = $nid
-              AND transport_stream_id = $tsid
-              AND service_id = $sid
-              AND start_time = $start
-              AND end_time = $end
-              AND title_hash = $hash;
-            """;
-        cmd.Parameters.AddWithValue("$rule", r.SourceRuleId.Value);
-        cmd.Parameters.AddWithValue("$nid", r.NetworkId);
-        cmd.Parameters.AddWithValue("$tsid", r.TransportStreamId);
-        cmd.Parameters.AddWithValue("$sid", r.ServiceId);
-        cmd.Parameters.AddWithValue("$start", r.StartTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$end", r.EndTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$hash", BuildTitleHash(r.Title));
-        var deleted = cmd.ExecuteNonQuery();
-
-        log.Add("KEYWORD_SUPPRESS", "UserEnabled",
-            $"service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} result={(deleted > 0 ? "DELETE" : "NONE")} reason={reason} ruleId={r.SourceRuleId.Value} res=R{r.Id} nid={r.NetworkId} tsid={r.TransportStreamId} sid={r.ServiceId} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} rule=release_contract");
-    }
-
-    private void AddKeywordSuppression(Reservation r, string reason, bool emitLog)
-    {
-        if (r.Source != ReservationSource.Keyword || !r.SourceRuleId.HasValue)
-            return;
-
-        using var con = db.Open();
-        AddKeywordSuppression(con, null, r, reason, emitLog);
-    }
-
-    private void AddKeywordSuppression(SqliteConnection con, SqliteTransaction? tx,
-        Reservation r, string reason, bool emitLog)
-    {
-        if (r.Source != ReservationSource.Keyword || !r.SourceRuleId.HasValue) return;
-        using var cmd = con.CreateCommand();
-        cmd.Transaction = tx;
-        cmd.CommandText = """
-            INSERT OR IGNORE INTO keyword_cancel_once
-              (rule_id, network_id, transport_stream_id, service_id,
-               start_time, end_time, title_hash, expires_at, created_at)
-            VALUES
-              ($rule, $nid, $tsid, $sid,
-               $start, $end, $hash, $expires, $created);
-            """;
-        cmd.Parameters.AddWithValue("$rule", r.SourceRuleId.Value);
-        cmd.Parameters.AddWithValue("$nid", r.NetworkId);
-        cmd.Parameters.AddWithValue("$tsid", r.TransportStreamId);
-        cmd.Parameters.AddWithValue("$sid", r.ServiceId);
-        cmd.Parameters.AddWithValue("$start", r.StartTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$end", r.EndTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$hash", BuildTitleHash(r.Title));
-        cmd.Parameters.AddWithValue("$expires", r.EndTime.ToString("O"));
-        cmd.Parameters.AddWithValue("$created", DateTime.Now.ToString("O"));
-        var inserted = cmd.ExecuteNonQuery();
-
-        if (emitLog)
-        {
-            log.Add("KEYWORD_SUPPRESS", "UserDisabled",
-                $"service={TrimForAudit(r.ServiceName)} title={TrimTitleForAudit(r.Title)} rawTitleBlank={RawTitleBlankForAudit(r.Title)} result={(inserted > 0 ? "INSERT" : "EXISTS")} reason={reason} ruleId={r.SourceRuleId.Value} res=R{r.Id} nid={r.NetworkId} tsid={r.TransportStreamId} sid={r.ServiceId} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} rule=release_contract");
-        }
-    }
-
-    /// <summary>自動検索の再マッチ時に、今回限り取消済みの放送回かどうかを軽量キーで判定する。</summary>
-    public bool IsKeywordCancelOnceSuppressed(int ruleId, EpgEvent ev)
-        => IsKeywordCancelOnceSuppressed(ruleId, ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.Start, ev.End, ev.Title);
-
-    public bool IsKeywordCancelOnceSuppressed(int ruleId, ushort networkId, ushort transportStreamId, ushort serviceId, DateTime start, DateTime end, string? title)
-    {
-        using var con = db.Open();
-        using var cmd = con.CreateCommand();
-        cmd.CommandText = """
-            SELECT 1 FROM keyword_cancel_once
-            WHERE rule_id = $rule
-              AND network_id = $nid
-              AND transport_stream_id = $tsid
-              AND service_id = $sid
-              AND start_time = $start
-              AND end_time = $end
-              AND title_hash = $hash
-            LIMIT 1;
-            """;
-        cmd.Parameters.AddWithValue("$rule", ruleId);
-        cmd.Parameters.AddWithValue("$nid", networkId);
-        cmd.Parameters.AddWithValue("$tsid", transportStreamId);
-        cmd.Parameters.AddWithValue("$sid", serviceId);
-        cmd.Parameters.AddWithValue("$start", start.ToString("O"));
-        cmd.Parameters.AddWithValue("$end", end.ToString("O"));
-        cmd.Parameters.AddWithValue("$hash", BuildTitleHash(title));
-        return cmd.ExecuteScalar() is not null;
-    }
-
-    /// <summary>番組終了済みの今回限り取消キーを削除する。運用ログには出さない。</summary>
-    public int PurgeExpiredKeywordCancelOnce(DateTime? now = null)
-    {
-        var t = (now ?? DateTime.Now).ToString("O");
-        using var con = db.Open();
-        using var cmd = con.CreateCommand();
-        cmd.CommandText = "DELETE FROM keyword_cancel_once WHERE expires_at < $now;";
-        cmd.Parameters.AddWithValue("$now", t);
-        return cmd.ExecuteNonQuery();
-    }
-
-    private static string BuildTitleHash(string? title)
-    {
-        var normalized = (title ?? string.Empty).Normalize(NormalizationForm.FormKC).Trim();
-        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(normalized));
-        return Convert.ToHexString(bytes);
-    }
 
     // ─── 予約録画オプション snapshot ─────────────────────────────
 
@@ -9613,16 +9555,6 @@ WHERE id = $id
             return;
         }
 
-        if (IsManualStoppedOccurrenceSuppressed(reservation))
-        {
-            var removed = DeleteScheduledProgramReservations(
-                "source_rule_id = $ruleId",
-                cmd => cmd.Parameters.AddWithValue("$ruleId", rule.Id),
-                "program_manual_stop_suppression");
-            log.Add("RESERVE_ENTRY", "ProgramSync",
-                $"result=SKIP_AUTOMATIC_RERECORD_AFTER_MANUAL_STOP removed={removed} ruleId={rule.Id} name=[{rule.Name}] service=[{reservation.ServiceName}] title=[{ReservationTitleDisplayContract.ForLog(reservation.Title)}] rawTitleBlank={ReservationTitleDisplayContract.RawBlankFlag(reservation.Title)} start={reservation.StartTime:MM/dd HH:mm} end={reservation.EndTime:MM/dd HH:mm} rule=release_contract");
-            return;
-        }
 
         // release_contract:
         // ProgramRule の投影予約は、ALLOC_ROUTE 内や PreRecEpg 再評価から複数回同期される。
@@ -10136,4 +10068,5 @@ WHERE id = $id
         _                => ReservationSource.Manual
     };
 }
+
 

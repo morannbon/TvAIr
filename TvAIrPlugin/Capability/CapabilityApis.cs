@@ -1,4 +1,4 @@
-﻿namespace TvAIrPlugin;
+namespace TvAIrPlugin;
 
 /// <summary>
 /// TvAIr本体能力をプラグインへ公開する新しい汎用Capability APIの入口。
@@ -10,6 +10,9 @@ public interface ITvAirPluginContext
     ITvAirLogPresentationApi LogPresentation { get; }
     ITvAirRecordingQualityPresentationApi RecordingQualityPresentation { get; }
     ITvAirReservationsApi Reservations { get; }
+    ITvAirReservationPresentationApi ReservationPresentation => throw new NotSupportedException("ReservationPresentation requires Host Contract 1.1.21.");
+    ITvAirExecutionAuthorityApi ExecutionAuthority => throw new NotSupportedException("ExecutionAuthority requires Host Contract 1.1.25.");
+    ITvAirIncomingExecutionApi IncomingExecution => throw new NotSupportedException("IncomingExecution requires Host Contract 1.1.26.");
     ITvAirRulesApi Rules { get; }
     ITvAirRecordingsApi Recordings { get; }
     ITvAirRecordingFilesApi RecordingFiles { get; }
@@ -41,6 +44,7 @@ public interface ITvAirPluginContext
     ITvAirPluginSelectionsApi PluginSelections { get; }
     ITvAirExternalLookupApi ExternalLookup { get; }
     ITvAirInternetAccessApi InternetAccess { get; }
+    ITvAirLocalNetworkApi LocalNetwork => throw new NotSupportedException("LocalNetwork requires Host Contract 1.1.20.");
 }
 
 // Runtime plugin implementations receive ITvAirPluginContext through
@@ -51,6 +55,8 @@ public interface ITvAirLogsApi
 {
     IReadOnlyList<TvAirLogEntryDto> Query(TvAirLogQueryDto? query = null);
     void Write(TvAirLogWriteDto entry);
+    /// <summary>Persist a plugin-owned operational event for user report copy, including public builds. Host Contract 1.1.24.</summary>
+    void WriteOperational(TvAirOperationalLogDto entry) => throw new NotSupportedException("Operational logs require Host Contract 1.1.24.");
     void AddTimeline(string title, string message);
     void AddAudit(string action, string message);
 }
@@ -334,6 +340,9 @@ public interface ITvAirReservationsApi
     TvAirChainPreviewDto PreviewChain(TvAirReservationPreviewRequestDto request);
     TvAirReservationOperationResultDto Add(TvAirReservationCreateDto request);
     TvAirReservationOperationResultDto Update(TvAirReservationUpdateDto request);
+    /// <summary>Cancels a scheduled booking through the Host cancellation policy; deletes terminal history.
+    /// Starting, recording and stopping reservations cannot be deleted. Force requires ManageReservations
+    /// and overrides ownership only, including every affected manual-chain member.</summary>
     TvAirReservationOperationResultDto Delete(TvAirReservationDeleteDto request);
 }
 
@@ -582,7 +591,11 @@ public sealed class TvAirRecordingHistoryDto
     public bool? FileCreated { get; init; }
     public long? DropCount { get; init; }
     public long? ErrorCount { get; init; }
+    /// <summary>Scrambled packets in the entire written TS. Retains its original meaning.</summary>
     public long? ScrambleCount { get; init; }
+    /// <summary>Host Contract 1.1.48: written scrambled ES packets of the selected service (PMT PIDs, including video/audio and retained data). Excludes PSI/SI and other services. Null means unavailable, not zero.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? TargetServiceScrambleCount { get; init; }
     public bool QualityDataAvailable { get; init; }
     public string QualityCompleteness { get; init; } = string.Empty;
     public string QualitySource { get; init; } = string.Empty;
@@ -640,6 +653,7 @@ public sealed class TvAirPlaybackProgressUpdateDto
 
 public interface ITvAirMediaInsightsApi
 {
+    /// <summary>Requires ReadMediaInsights, or all of ReadRecordingHistory, ReadReservations and ReadPlaybackProgress.</summary>
     TvAirMediaContextSnapshotDto GetContextSnapshot(TvAirMediaContextQueryDto? query = null);
 }
 
@@ -674,6 +688,7 @@ public sealed class TvAirMediaBucketDto
 
 public interface ITvAirContentDiscoveryApi
 {
+    /// <summary>Requires ReadContentDiscovery, or ReadProgramGuideProjection for live content and both ReadRecordingHistory and ReadPlaybackProgress for recordings.</summary>
     TvAirContentDiscoveryResultDto SearchAvailable(TvAirContentDiscoveryQueryDto query);
 }
 
@@ -685,6 +700,7 @@ public sealed class TvAirContentDiscoveryQueryDto
     public bool IncludeRecordings { get; init; } = true;
     public bool UnwatchedOnly { get; init; }
     public bool ResumableOnly { get; init; }
+    /// <summary>Genre labels excluded from both live and recorded candidates. Unknown genres are retained.</summary>
     public IReadOnlyList<string> ExcludedGenres { get; init; } = Array.Empty<string>();
     public int Limit { get; init; } = 100;
 }
@@ -802,7 +818,11 @@ public sealed class TvAirRecordingInspectionResultDto
     public string State { get; init; } = string.Empty;
     public long? DropCount { get; init; }
     public long? ErrorCount { get; init; }
+    /// <summary>Scrambled packets in the entire written TS. Retains its original meaning.</summary>
     public long? ScrambleCount { get; init; }
+    /// <summary>Host Contract 1.1.48: written scrambled ES packets of the selected service (PMT PIDs, including video/audio and retained data). Excludes PSI/SI and other services. Null means unavailable, not zero.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? TargetServiceScrambleCount { get; init; }
     public string? Summary { get; init; }
 }
 
@@ -1488,6 +1508,9 @@ public interface ITvAirSettingsApi
     TvAirUiSettingsDto GetUiSettings();
     TvAirPluginHostSettingsDto GetPluginHostSettings();
     TvAirPathSettingsDto GetPaths();
+    /// <summary>Host Contract 1.1.31. Cached normal recording base directory; requires ReadSafePaths.
+    /// Does not select relay destinations or create directories. Throws when unresolved.</summary>
+    string GetRecordingDirectory() => throw new NotSupportedException("Recording directory is not provided by this host.");
 }
 
 public sealed class TvAirRecordingSettingsDto
@@ -1795,7 +1818,11 @@ public sealed class TvAirRecordingResultDto
     public bool? FileCreated { get; init; }
     public long? Drop { get; init; }
     public long? Error { get; init; }
+    /// <summary>Scrambled packets in the entire written TS. Retains its original meaning.</summary>
     public long? Scramble { get; init; }
+    /// <summary>Host Contract 1.1.48: written scrambled ES packets of the selected service (PMT PIDs, including video/audio and retained data). Excludes PSI/SI and other services. Null means unavailable, not zero.</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition=System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public long? TargetServiceScramble { get; init; }
     public bool QualityDataAvailable { get; init; }
     public string QualityCompleteness { get; init; } = string.Empty;
     public string QualitySource { get; init; } = string.Empty;
@@ -1943,4 +1970,14 @@ public sealed class TvAirLoadedPluginDto
     public IReadOnlyList<string> RequiredCapabilities { get; init; } = Array.Empty<string>();
     public IReadOnlyList<PluginPermission> Permissions { get; init; } = Array.Empty<PluginPermission>();
     public bool UsesRuntimeContext { get; init; }
+}
+
+public enum TvAirOperationalLogOutcome { Succeeded, Waiting, Unavailable }
+public sealed class TvAirOperationalLogDto
+{
+    public string Code {get;init;}="";
+    public string Target {get;init;}="";
+    public string Message {get;init;}="";
+    public string Detail {get;init;}="";
+    public TvAirOperationalLogOutcome Outcome {get;init;}
 }

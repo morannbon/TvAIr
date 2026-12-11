@@ -12,6 +12,8 @@ internal sealed record PluginReservationMutationResult(bool Success, int? Reserv
 /// </summary>
 internal sealed class PluginReservationOperationService
 {
+    internal ReservationStore ExecutionStore => _reservationStore;
+    internal ReservationAllocationRouteService ExecutionRoute => _allocationRoute;
     private readonly ReservationStore _reservationStore;
     private readonly ReservationAllocationRouteService _allocationRoute;
     private readonly PluginTypedEventHub _typedEvents;
@@ -209,6 +211,9 @@ internal sealed class PluginReservationOperationService
             if (!force && !IsOwnedByPlugin(existing, owner))
                 return new PluginReservationMutationResult(false, reservationId, "このプラグインが作成した予約ではありません。");
 
+            if (existing.Status == ReservationStatus.Scheduled)
+                return CancelScheduled(owner, existing, force, commitEvents);
+
             // PLUGIN_PHYSICAL_DELETE_TERMINAL_CAS_INVARIANT:
             // force は所有者確認だけを迂回できる。Scheduled / Starting / Recording / Stopping を物理削除する権限にはしない。
             // 物理削除はUIと同じ終端予約Status＋DataVersion＋チェーントポロジーCASを必ず通す。
@@ -236,6 +241,44 @@ internal sealed class PluginReservationOperationService
                 return new(false, reservationId, "予約は削除済みですが、保存後の処理に失敗しました。予約一覧を確認してください。");
             }
             return new PluginReservationMutationResult(false, reservationId, ex.Message);
+        }
+    }
+
+    private PluginReservationMutationResult CancelScheduled(string owner, Reservation existing, bool force,
+        Action commitEvents)
+    {
+        var targets = _allocationRoute.GetReservationCancellationTargets(existing.Id);
+        if (targets.Count == 0)
+            return new(false, existing.Id, "予約状態が更新されました。再読み込みしてください。");
+        // Manual chain cancellation may include a suffix. Preserve ownership for every affected booking.
+        if (!force && targets.Any(r => !IsOwnedByPlugin(r, owner)))
+            return new(false, existing.Id, "取消対象に別の作成元の予約が含まれています。");
+        if (targets.Any(r => r.Status is ReservationStatus.Starting or ReservationStatus.Recording or ReservationStatus.Stopping))
+            return new(false, existing.Id, "開始処理中または録画中の予約は取り消せません。");
+        var command = new ReservationCancellationCommand(existing.Id, targets);
+        try
+        {
+            var allocation = _allocationRoute.Run(new ReservationAllocationRouteRequest(
+                Source: "Plugin", Action: "CancelReservation", SyncProgramRuleReservations: false,
+                RefreshPreRecordEpgEntries: true, RefreshWakeTask: true,
+                WakeRefreshMode: ReservationAllocationWakeRefreshMode.BoundedCoalesce,
+                TopologyCommands: new[] { command }, RejectDeferredTopologyCommands: true));
+            if (command.Result is not { Applied: true } outcome)
+                return new(false, existing.Id, "予約状態が更新されたか別の処理が進行中のため取り消していません。再読み込みしてください。");
+            commitEvents();
+            AddAuditLog(owner, "CancelReservation",
+                $"id=R{existing.Id} title={existing.Title} force={force} targetCount={outcome.Cancelled.Count} events=OUTBOX_COMMITTED commonRoute=ALLOC_ROUTE rule=release_contract");
+            return new(true, existing.Id, allocation.RetryRequired
+                ? "予約は取消済みです。割当には再評価が必要です。" : "予約を取り消しました。");
+        }
+        catch
+        {
+            if (command.Result is { Applied: true })
+            {
+                commitEvents();
+                return new(false, existing.Id, "予約は取消済みですが保存後の処理に失敗しました。予約一覧を確認してください。");
+            }
+            throw;
         }
     }
 

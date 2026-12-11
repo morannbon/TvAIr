@@ -1,4 +1,4 @@
-/* TvAIr list-page layout ownership contract
+﻿/* TvAIr list-page layout ownership contract
    This file owns list-page geometry, scroll roots, and column schemas.
    Scope: reservations.html, keyword.html, program-rules.html, new-reservation.html.
    Not in scope: program guide, plugins, recording/EPG/tuner logic. */
@@ -412,6 +412,7 @@ body.tvair-reservation-page #rsv-table:not([data-table-schema]) tr{
   grid-template-columns:
     var(--rsv-index-w)
     var(--rsv-toggle-w)
+    var(--rsv-choice-columns,)
     var(--rsv-priority-w)
     var(--rsv-date-w)
     var(--rsv-time-w)

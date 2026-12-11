@@ -18,6 +18,7 @@ public abstract class ReservationTopologyCommand
     internal virtual bool RetainIfUnexecuted => false;
     internal virtual string? DeferredReason => null;
     internal virtual bool RequiresAllocationAfterCommit => true;
+    internal virtual bool RequiresDerivedProjectionAfterCommit => false;
     internal virtual bool RequiresRuntimeReconciliation => false;
     internal virtual bool RequiresSchedulerContext => RequiresRuntimeReconciliation;
     internal virtual void PrepareSchedulerContext(ReservationScheduler scheduler) { }

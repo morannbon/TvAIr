@@ -1,4 +1,4 @@
-﻿using System.Threading.Channels;
+using System.Threading.Channels;
 using TvAIr.Core;
 using TvAIr.Channel;
 using TvAIr.Schedule;
@@ -361,6 +361,7 @@ public sealed class PluginTypedEventHub : IDisposable
             Drop = source.Drop,
             Error = source.Error,
             Scramble = source.Scramble,
+            TargetServiceScramble = source.TargetServiceScramble,
             QualityDataAvailable = source.QualityDataAvailable,
             QualityCompleteness = source.QualityCompleteness,
             QualitySource = source.QualitySource,

@@ -59,7 +59,8 @@ internal sealed class PluginReadModelSource
         };
 
     public IReadOnlyList<Reservation> GetReservations()
-        => _reservationStore.GetAll();
+        => _reservationStore.GetAll()
+            .Where(_reservationStore.IsVisibleReservation).ToArray();
 
     public string ResolveCurrentServiceName(ushort networkId, ushort transportStreamId, ushort serviceId, string? storedFallback = null)
         => ServiceIdentityContract.ResolveCurrentServiceName(

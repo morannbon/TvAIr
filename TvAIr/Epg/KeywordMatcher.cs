@@ -1,4 +1,4 @@
-﻿using System.Text;
+using System.Text;
 using System.Globalization;
 using System.Text.RegularExpressions;
 using TvAIr.Channel;
@@ -289,7 +289,6 @@ public sealed class KeywordMatcher
         _log.Add("KEYWORD_MATCH_BEGIN", "KeywordMatcher", $"自動検索マッチング開始: enabledRules={rules.Count}");
 
         var now = DateTime.Now;
-        _rsvStore.PurgeExpiredKeywordCancelOnce(now);
         // A full RunMatching execution observes one programme-source snapshot. Incremental EPG
         // matching instead projects only the rows from the transport stream that was just
         // committed. Both paths feed the same matching pipeline below; only the input scope differs.
@@ -336,11 +335,6 @@ public sealed class KeywordMatcher
         // Matcher の「既存予約」判定は、現在も予約・録画責務を持つ行と、同一発生回の
         // 完了/失敗証拠だけを正本とする。Cancelled は一律の既存予約証拠にしない。
         //
-        // ユーザーが自動検索予約を取消した意思は keyword_cancel_once、録画を手動停止した
-        // 意思は manual_stopped_occurrences が同一発生回単位で保持する。Cancelled 行まで
-        // ここで無条件抑止すると、ルール再整合や内部処理で取消状態になった未来番組が、
-        // 正規の再マッチでも永久に再生成されない。ユーザー意思の抑止責務を専用Storeへ
-        // 一本化し、Cancelled 履歴そのものは再生成可否の正本にしない。
         var allReservations = _rsvStore.GetAll();
         var existingReservations = allReservations
             .Where(IsAuthoritativeExistingReservationForKeywordMatch)
@@ -397,8 +391,6 @@ public sealed class KeywordMatcher
         var crosscheckExpected = 0;
         var crosscheckExistingEvent = 0;
         var crosscheckExistingSchedule = 0;
-        var crosscheckKeywordCancel = 0;
-        var crosscheckManualStop = 0;
         var crosscheckPastStartAdmission = 0;
         var crosscheckUnaccounted = 0;
         var crosscheckSourceExpected = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -517,16 +509,6 @@ public sealed class KeywordMatcher
                 crosscheckExistingSchedule++;
                 continue;
             }
-            if (_rsvStore.IsKeywordCancelOnceSuppressed(firstRule.Id, ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.Start, ev.End, RawTitleForSuppression(ev)))
-            {
-                crosscheckKeywordCancel++;
-                continue;
-            }
-            if (_rsvStore.IsManualStoppedOccurrenceSuppressed(ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.EventId, ev.Start, ev.End, RawTitleForSuppression(ev)))
-            {
-                crosscheckManualStop++;
-                continue;
-            }
             if (IsPastNewKeywordAdmissionBoundary(ev, now))
             {
                 crosscheckPastStartAdmission++;
@@ -580,8 +562,6 @@ public sealed class KeywordMatcher
         var ruleMatchedCount = 0;
         var suppressedByExistingEventCount = 0;
         var suppressedByExistingScheduleCount = 0;
-        var suppressedByKeywordCancelOnceCount = 0;
-        var suppressedByManualStopAutomaticRerecordCount = 0;
         var suppressedByPastStartAdmissionCount = 0;
         var existingSuppressionSamples = new List<string>();
 
@@ -594,7 +574,7 @@ public sealed class KeywordMatcher
         // bounded evidence, but reserve KEYWORD_MATCH_GLOBAL_CROSSCHECK for the post-commit
         // authoritative result emitted after Add/suppression processing completes.
         _log.Add("KEYWORD_MATCH_GLOBAL_PRECOMMIT", "KeywordMatcher",
-            $"result={(crosscheckUnaccounted == 0 ? "SETTLED" : "PENDING_ADD")} scope={matchScope} events={events.Count} rules={compiled.Count} pairs={crosscheckPairs} expectedOccurrences={crosscheckExpected} existingEvent={crosscheckExistingEvent} existingSchedule={crosscheckExistingSchedule} keywordCancel={crosscheckKeywordCancel} manualStop={crosscheckManualStop} pastStartAdmission={crosscheckPastStartAdmission} pendingAdd={crosscheckUnaccounted} sourceExpected=[{FormatSourceCounts(crosscheckSourceExpected)}] rule=keyword_match_global_precommit");
+            $"result={(crosscheckUnaccounted == 0 ? "SETTLED" : "PENDING_ADD")} scope={matchScope} events={events.Count} rules={compiled.Count} pairs={crosscheckPairs} expectedOccurrences={crosscheckExpected} existingEvent={crosscheckExistingEvent} existingSchedule={crosscheckExistingSchedule} pastStartAdmission={crosscheckPastStartAdmission} pendingAdd={crosscheckUnaccounted} sourceExpected=[{FormatSourceCounts(crosscheckSourceExpected)}] rule=keyword_match_global_precommit");
         if (crosscheckUnaccounted > 0)
         {
             _log.Add("KEYWORD_MATCH_GLOBAL_PENDING_ADD", "KeywordMatcher",
@@ -651,21 +631,7 @@ public sealed class KeywordMatcher
             ruleMatchedCount++;
             var rule = matchedEntry.Rule;
 
-            if (_rsvStore.IsKeywordCancelOnceSuppressed(rule.Id, ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.Start, ev.End, RawTitleForSuppression(ev)))
-            {
-                // release_contract: user-suppressed keyword hits are expected persisted state.
-                // Keep the per-program details out of the regular log and emit a summary after matching.
-                suppressedByKeywordCancelOnceCount++;
-                continue;
-            }
 
-            // 手動停止後は自動検索による同一発生回の勝手な再生成だけを抑止する。
-            // 番組表・今すぐ録画・検索結果からのユーザー明示予約は抑止キーを残したままSource判定で通す。
-            if (_rsvStore.IsManualStoppedOccurrenceSuppressed(ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.EventId, ev.Start, ev.End, RawTitleForSuppression(ev)))
-            {
-                suppressedByManualStopAutomaticRerecordCount++;
-                continue;
-            }
 
             // KEYWORD_NEW_RESERVATION_ADMISSION_BOUNDARY:
             // Automatic search must not create a brand-new Scheduled reservation after the
@@ -719,7 +685,8 @@ public sealed class KeywordMatcher
                 // 同一番組の予約は既存ReservationIdへ収束させる。
                 var addResult = _rsvStore.AddOrGetActiveParent(
                     rsv,
-                    new ReservationRecordingOptions(rule.RecordCurrentServiceOnly, rule.RecordSubtitles));
+                    new ReservationRecordingOptions(rule.RecordCurrentServiceOnly, rule.RecordSubtitles),
+                    DescribeMatch(ev, matchedEntry));
                 var reservationId = addResult.ReservationId;
                 _projectionMetadataStore.UpsertFromProjectedEvent(reservationId, ev);
                 if (string.Equals(ev.ProjectionState, ProjectedEventStates.OverlayOnly, StringComparison.OrdinalIgnoreCase)
@@ -758,8 +725,6 @@ public sealed class KeywordMatcher
         // newly-added hit from a true insertion/suppression accounting failure.
         var postExistingEvent = crosscheckExistingEvent;
         var postExistingSchedule = crosscheckExistingSchedule;
-        var postKeywordCancel = crosscheckKeywordCancel;
-        var postManualStop = crosscheckManualStop;
         var postPastStartAdmission = crosscheckPastStartAdmission;
         var postUnaccounted = 0;
         var postSourceUnaccounted = new Dictionary<string, int>(StringComparer.Ordinal);
@@ -781,16 +746,6 @@ public sealed class KeywordMatcher
                 postExistingSchedule++;
                 continue;
             }
-            if (_rsvStore.IsKeywordCancelOnceSuppressed(rule.Id, ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.Start, ev.End, RawTitleForSuppression(ev)))
-            {
-                postKeywordCancel++;
-                continue;
-            }
-            if (_rsvStore.IsManualStoppedOccurrenceSuppressed(ev.NetworkId, ev.TransportStreamId, ev.ServiceId, ev.EventId, ev.Start, ev.End, RawTitleForSuppression(ev)))
-            {
-                postManualStop++;
-                continue;
-            }
             if (IsPastNewKeywordAdmissionBoundary(ev, DateTime.Now))
             {
                 postPastStartAdmission++;
@@ -805,7 +760,7 @@ public sealed class KeywordMatcher
         }
 
         _log.Add("KEYWORD_MATCH_GLOBAL_CROSSCHECK", "KeywordMatcher",
-            $"result={(postUnaccounted == 0 ? "OK" : "UNACCOUNTED")} phase=post_commit scope={matchScope} events={events.Count} rules={compiled.Count} pairs={crosscheckPairs} expectedOccurrences={crosscheckExpected} existingEvent={postExistingEvent} existingSchedule={postExistingSchedule} keywordCancel={postKeywordCancel} manualStop={postManualStop} pastStartAdmission={postPastStartAdmission} unaccounted={postUnaccounted} conservation={crosscheckExpected}={postExistingEvent}+{postExistingSchedule}+{postKeywordCancel}+{postManualStop}+{postPastStartAdmission}+{postUnaccounted} sourceExpected=[{FormatSourceCounts(crosscheckSourceExpected)}] addedThisRun={totalAdded} rule=keyword_match_global_crosscheck");
+            $"result={(postUnaccounted == 0 ? "OK" : "UNACCOUNTED")} phase=post_commit scope={matchScope} events={events.Count} rules={compiled.Count} pairs={crosscheckPairs} expectedOccurrences={crosscheckExpected} existingEvent={postExistingEvent} existingSchedule={postExistingSchedule} pastStartAdmission={postPastStartAdmission} unaccounted={postUnaccounted} conservation={crosscheckExpected}={postExistingEvent}+{postExistingSchedule}+{postPastStartAdmission}+{postUnaccounted} sourceExpected=[{FormatSourceCounts(crosscheckSourceExpected)}] addedThisRun={totalAdded} rule=keyword_match_global_crosscheck");
         if (postUnaccounted > 0)
         {
             var postRuleSummary = string.Join(",", postRuleUnaccounted.OrderBy(x => x.Key).Select(x => $"rule{x.Key}={x.Value}"));
@@ -813,9 +768,9 @@ public sealed class KeywordMatcher
                 $"result=UNACCOUNTED phase=post_commit sourceUnaccounted=[{FormatSourceCounts(postSourceUnaccounted)}] ruleUnaccounted=[{postRuleSummary}] samples=[{string.Join("/", postUnaccountedSamples)}] rule=keyword_match_global_crosscheck");
         }
 
-        if (suppressedByKeywordCancelOnceCount > 0 || suppressedByManualStopAutomaticRerecordCount > 0 || suppressedByPastStartAdmissionCount > 0)
+        if (suppressedByPastStartAdmissionCount > 0)
             _log.Add("KEYWORD_MATCH", "SuppressedSummary",
-                $"result=OK keywordCancelOnce={suppressedByKeywordCancelOnceCount} manualStopAutomaticRerecord={suppressedByManualStopAutomaticRerecordCount} pastStartAdmission={suppressedByPastStartAdmissionCount} rule=release_contract");
+                $"result=OK pastStartAdmission={suppressedByPastStartAdmissionCount} rule=release_contract");
 
         var actionableDiagnostic = postUnaccounted > 0 || projectionRejectedCounts.Values.Sum() > 0;
         if (actionableDiagnostic)
@@ -840,7 +795,7 @@ public sealed class KeywordMatcher
                 $"result=DIAGNOSTIC scope=title_expression_positive_but_projection_guard_rejected counts=[{projectionRejectedSummary}] samples=[{(projectionRejectedSamples.Count == 0 ? "-" : string.Join("/", projectionRejectedSamples))}] rule=keyword_match_projection_diagnostics");
 
             _log.Add("KEYWORD_MATCH_DIAGNOSTICS", "KeywordMatcher",
-                $"result=DIAGNOSTIC eventsRead={events.Count} compiledRules={compiled.Count} ruleMatched={ruleMatchedCount} existingEventSuppressed={suppressedByExistingEventCount} existingScheduleSuppressed={suppressedByExistingScheduleCount} keywordCancelSuppressed={suppressedByKeywordCancelOnceCount} manualStopSuppressed={suppressedByManualStopAutomaticRerecordCount} added={totalAdded} titlePositiveRejected={titlePositiveRejectedCounts.Values.Sum()} existingSample=[{(existingSuppressionSamples.Count == 0 ? "-" : string.Join("/", existingSuppressionSamples))}] rule=keyword_match_diagnostics");
+                $"result=DIAGNOSTIC eventsRead={events.Count} compiledRules={compiled.Count} ruleMatched={ruleMatchedCount} existingEventSuppressed={suppressedByExistingEventCount} existingScheduleSuppressed={suppressedByExistingScheduleCount} added={totalAdded} titlePositiveRejected={titlePositiveRejectedCounts.Values.Sum()} existingSample=[{(existingSuppressionSamples.Count == 0 ? "-" : string.Join("/", existingSuppressionSamples))}] rule=keyword_match_diagnostics");
 
             var rulePipelineSummary = string.Join("/", rulePipeline.Values
                 .OrderBy(x => x.RuleId)
@@ -856,7 +811,7 @@ public sealed class KeywordMatcher
         }
 
         _log.Add("KEYWORD_MATCH_DONE", "KeywordMatcher",
-            $"自動検索予約完了: {totalAdded}件追加 suppressedExistingEvent={suppressedByExistingEventCount} suppressedExistingSchedule={suppressedByExistingScheduleCount} suppressedKeywordCancelOnce={suppressedByKeywordCancelOnceCount} suppressedManualStop={suppressedByManualStopAutomaticRerecordCount} suppressedPastStartAdmission={suppressedByPastStartAdmissionCount} rule=release_contract");
+            $"自動検索予約完了: {totalAdded}件追加 suppressedExistingEvent={suppressedByExistingEventCount} suppressedExistingSchedule={suppressedByExistingScheduleCount} suppressedPastStartAdmission={suppressedByPastStartAdmissionCount} rule=release_contract");
 #if TVAIR_DEVELOPER_DIAGNOSTICS
         var matcherAllocatedAtExit = GC.GetAllocatedBytesForCurrentThread();
         _log.Add("KEYWORD_MATCH_ALLOCATION", "KeywordMatcher",
@@ -991,7 +946,7 @@ public sealed class KeywordMatcher
             : $"schedule:{KeywordScheduleDedupeKey(reservation)}";
 
     // EventIdはサービス内で再利用されるため、EventId単独では放送発生回を一意に識別できない。
-    // 取消・完了履歴による抑止は同じ開始・終了時刻の発生回だけに限定し、
+    // 完了・失敗による既存判定は同じ開始・終了時刻の発生回だけに限定し、
     // 将来の別番組が同じEventIdを再利用した場合まで誤って既存扱いしてはならない。
     private static string KeywordEventOccurrenceDedupeKey(ProjectedProgramEvent ev)
         => $"{ev.NetworkId}:{ev.TransportStreamId}:{ev.ServiceId}:{ev.EventId}:{ev.Start:O}:{ev.End:O}";
@@ -1039,8 +994,6 @@ public sealed class KeywordMatcher
         return ev.Title;
     }
 
-    private static string RawTitleForSuppression(ProjectedProgramEvent ev)
-        => ev.DbEvent?.Title ?? ev.Title;
 
 
     public IReadOnlyList<KeywordRuleReservationGroup> GetRuleReservationGroups()
@@ -1596,6 +1549,24 @@ public sealed class KeywordMatcher
         HashSet<int> Days,
         byte FieldMask);
 
+    private sealed record MatchEvidence(string Field, string Term, string Excerpt, string Mode);
+
+    // Evidence uses the admission matcher and the same programme snapshot, only at
+    // the new-reservation boundary. It does not add state to the per-scan caches.
+    private static string DescribeMatch(ProjectedProgramEvent ev, CompiledKeywordRule entry)
+    {
+        var evidence = new List<MatchEvidence>();
+        try
+        {
+            var target = BuildTarget(ev, entry.FieldMask) with { Evidence = evidence };
+            if (!entry.IncludeMatcher.IsMatch(target)) return "一致理由を再取得できませんでした";
+        }
+        catch (RegexMatchTimeoutException) { return "一致理由の取得が時間切れになりました"; }
+        static string Safe(string text, int limit) => new(text.Where(c => !char.IsControl(c)).Take(limit).ToArray());
+        var parts = evidence.Take(8).Select(e => $"一致語「{Safe(e.Term, 96)}」 対象={e.Field} 方式={e.Mode} 該当「{Safe(e.Excerpt, 144)}」");
+        return string.Join(" / ", parts) + (evidence.Count > 8 ? " / 以降省略" : "");
+    }
+
     // release_contract KeywordMatcherFieldSemanticSingleSource:
     // Title / Outline / Detail / Cast stay as independent semantic fields. Normalization is cached
     // per selected field, and logical terms may be satisfied by different selected fields, but
@@ -1615,6 +1586,8 @@ public sealed class KeywordMatcher
 
     private readonly record struct MatchTarget(byte FieldMask, MatchFields Fields)
     {
+        public List<MatchEvidence>? Evidence { get; init; }
+
         public bool IsEmpty
         {
             get
@@ -1629,42 +1602,64 @@ public sealed class KeywordMatcher
 
         public bool MatchesRegex(Regex rx)
         {
-            if ((FieldMask & 0x1) != 0 && MatchRegex(Fields.Title, rx)) return true;
-            if ((FieldMask & 0x2) != 0 && MatchRegex(Fields.Outline, rx)) return true;
-            if ((FieldMask & 0x4) != 0 && MatchRegex(Fields.Detail, rx)) return true;
-            if ((FieldMask & 0x8) != 0 && MatchRegex(Fields.Cast, rx)) return true;
+            if ((FieldMask & 0x1) != 0 && MatchRegex(Fields.Title, rx, Evidence, "タイトル")) return true;
+            if ((FieldMask & 0x2) != 0 && MatchRegex(Fields.Outline, rx, Evidence, "概要")) return true;
+            if ((FieldMask & 0x4) != 0 && MatchRegex(Fields.Detail, rx, Evidence, "詳細")) return true;
+            if ((FieldMask & 0x8) != 0 && MatchRegex(Fields.Cast, rx, Evidence, "出演者")) return true;
             return false;
         }
 
         public bool MatchesTerm(string rawTerm, string normalizedTerm, string compactTerm)
         {
-            if ((FieldMask & 0x1) != 0 && MatchTerm(Fields.Title, rawTerm, normalizedTerm, compactTerm)) return true;
-            if ((FieldMask & 0x2) != 0 && MatchTerm(Fields.Outline, rawTerm, normalizedTerm, compactTerm)) return true;
-            if ((FieldMask & 0x4) != 0 && MatchTerm(Fields.Detail, rawTerm, normalizedTerm, compactTerm)) return true;
-            if ((FieldMask & 0x8) != 0 && MatchTerm(Fields.Cast, rawTerm, normalizedTerm, compactTerm)) return true;
+            if ((FieldMask & 0x1) != 0 && MatchTerm(Fields.Title, rawTerm, normalizedTerm, compactTerm, Evidence, "タイトル")) return true;
+            if ((FieldMask & 0x2) != 0 && MatchTerm(Fields.Outline, rawTerm, normalizedTerm, compactTerm, Evidence, "概要")) return true;
+            if ((FieldMask & 0x4) != 0 && MatchTerm(Fields.Detail, rawTerm, normalizedTerm, compactTerm, Evidence, "詳細")) return true;
+            if ((FieldMask & 0x8) != 0 && MatchTerm(Fields.Cast, rawTerm, normalizedTerm, compactTerm, Evidence, "出演者")) return true;
             return false;
         }
 
-        private static bool MatchRegex(MatchText field, Regex rx)
-            => !field.IsEmpty && (rx.IsMatch(field.Raw) || rx.IsMatch(field.Normalized));
-
-        private static bool MatchTerm(MatchText field, string rawTerm, string normalizedTerm, string compactTerm)
+        private static bool MatchRegex(MatchText field, Regex rx, List<MatchEvidence>? evidence, string name)
         {
             if (field.IsEmpty) return false;
-            if (field.Raw.Contains(rawTerm, StringComparison.OrdinalIgnoreCase)
-                || field.Normalized.Contains(normalizedTerm, StringComparison.OrdinalIgnoreCase))
-                return true;
-            return !string.IsNullOrWhiteSpace(compactTerm)
-                && ContainsIgnoringWhitespace(field.Normalized, compactTerm);
+            if (evidence is null) return rx.IsMatch(field.Raw) || rx.IsMatch(field.Normalized);
+            var match = rx.Match(field.Raw);
+            if (match.Success) return RecordMatch(evidence, name, rx.ToString(), field.Raw, match.Index, match.Length, "raw_regex");
+            match = rx.Match(field.Normalized);
+            return match.Success && RecordMatch(evidence, name, rx.ToString(), field.Normalized, match.Index, match.Length, "normalized_regex");
+        }
+
+        private static bool MatchTerm(MatchText field, string rawTerm, string normalizedTerm, string compactTerm,
+            List<MatchEvidence>? evidence, string name)
+        {
+            if (field.IsEmpty) return false;
+            var index = field.Raw.IndexOf(rawTerm, StringComparison.OrdinalIgnoreCase);
+            if (index >= 0) return RecordMatch(evidence, name, rawTerm, field.Raw, index, rawTerm.Length, "raw");
+            index = field.Normalized.IndexOf(normalizedTerm, StringComparison.OrdinalIgnoreCase);
+            if (index >= 0) return RecordMatch(evidence, name, rawTerm, field.Normalized, index, normalizedTerm.Length, "normalized");
+            index = FindIgnoringWhitespace(field.Normalized, compactTerm, out var length);
+            return index >= 0 && RecordMatch(evidence, name, rawTerm, field.Normalized, index, length, "normalized_ignore_whitespace");
+        }
+
+        private static bool RecordMatch(List<MatchEvidence>? evidence, string field, string term,
+            string text, int index, int length, string mode)
+        {
+            if (evidence is not null)
+            {
+                var start = Math.Max(0, index - 24);
+                var end = Math.Min(text.Length, index + Math.Min(length, 96) + 24);
+                evidence.Add(new(field, term, text[start..end], mode));
+            }
+            return true;
         }
 
         // Semantically equivalent to CompactNormalizedForMatch(field).Contains(compactTerm),
         // but scans the normalized field directly and skips whitespace instead of allocating a
         // second full-size compact string for every Title / Outline / Detail / Cast field.
-        private static bool ContainsIgnoringWhitespace(string text, string compactTerm)
+        private static int FindIgnoringWhitespace(string text, string compactTerm, out int length)
         {
+            length = 0;
             if (string.IsNullOrEmpty(text) || string.IsNullOrEmpty(compactTerm))
-                return false;
+                return -1;
 
             for (var start = 0; start < text.Length; start++)
             {
@@ -1691,9 +1686,12 @@ public sealed class KeywordMatcher
                 }
 
                 if (termIndex == compactTerm.Length)
-                    return true;
+                {
+                    length = textIndex - start;
+                    return start;
+                }
             }
-            return false;
+            return -1;
         }
 
         private static bool CharEqualsIgnoreCase(string left, int leftIndex, string right, int rightIndex)
@@ -1960,9 +1958,14 @@ public sealed class KeywordMatcher
 
         public override bool IsMatch(MatchTarget target)
         {
+            var evidenceStart = target.Evidence?.Count ?? 0;
             for (var i = 0; i < _nodes.Length; i++)
             {
-                if (!_nodes[i].IsMatch(target)) return false;
+                if (!_nodes[i].IsMatch(target))
+                {
+                    if (target.Evidence is { } evidence) evidence.RemoveRange(evidenceStart, evidence.Count - evidenceStart);
+                    return false;
+                }
             }
             return true;
         }

@@ -89,7 +89,7 @@ internal static class UserReportCopyFormatter
                 if (parsed.RootElement.ValueKind == JsonValueKind.Object)
                 {
                     foreach (var property in parsed.RootElement.EnumerateObject())
-                        if (AllowedDetail.Contains(property.Name) && property.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
+                        if ((AllowedDetail.Contains(property.Name) || (e.Code == "PLUGIN_OPERATION" && property.Name is "operationCode" or "detail")) && property.Value.ValueKind is JsonValueKind.String or JsonValueKind.Number or JsonValueKind.True or JsonValueKind.False)
                             details[property.Name] = Clean(property.Value.ToString());
                 }
             }

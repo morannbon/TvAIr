@@ -26,18 +26,22 @@ namespace TvAIr.Plugin;
 /// </summary>
 internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDisposable
 {
+    private readonly Func<ITvAirExecutionAuthorityApi> _executionAuthority;
+    private readonly Func<ITvAirIncomingExecutionApi> _incomingExecution;
     public PluginRuntimeContext(
         ITvAirPluginContext hostApis,
         TvAirPluginRuntimeDescriptor descriptor,
         Assembly pluginAssembly,
         TvAIr.Core.LogRepository log,
         PluginScopedServiceFactory scopedServices,
+        string pluginId,
         IReadOnlyCollection<PluginPermission> permissions,
         PluginPathPickerHostService pathPickerHost,
         Func<string, VideoOverlayViewerTarget?>? resolveViewerTarget = null)
     {
+        _executionAuthority = () => hostApis.ExecutionAuthority;
+        _incomingExecution = () => hostApis.IncomingExecution;
         _log = log ?? throw new ArgumentNullException(nameof(log));
-        var pluginId = scopedServices.NormalizePluginId(descriptor.PluginId, descriptor.DisplayName);
         _runtimeManager = new PluginRuntimeManager(pluginId, descriptor.SdkContractVersion);
         _surfaceManager = new PluginSurfaceManager(_runtimeManager, descriptor.Surfaces);
         _windowManager = new PluginWindowManager(_runtimeManager, descriptor.Windows, hostApis.Windows);
@@ -65,6 +69,7 @@ internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDispos
         RegisterBridgeMethods();
 
         Reservations = hostApis.Reservations;
+        ReservationPresentation = hostApis.ReservationPresentation;
         Rules = hostApis.Rules;
         Recordings = hostApis.Recordings;
         RecordingFiles = hostApis.RecordingFiles;
@@ -90,6 +95,7 @@ internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDispos
         PluginSelections = hostApis.PluginSelections;
         ExternalLookup = hostApis.ExternalLookup;
         InternetAccess = hostApis.InternetAccess;
+        LocalNetwork = hostApis.LocalNetwork;
     }
 
     private readonly PluginRuntimeManager _runtimeManager;
@@ -118,6 +124,9 @@ internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDispos
     public ITvAirPathPickerApi PathPicker { get; }
     public TvAIrPlugin.Storage.ITvAirPluginStorageApi Storage { get; }
     public ITvAirReservationsApi Reservations { get; }
+    public ITvAirReservationPresentationApi ReservationPresentation { get; }
+    public ITvAirExecutionAuthorityApi ExecutionAuthority => _executionAuthority();
+    public ITvAirIncomingExecutionApi IncomingExecution => _incomingExecution();
     public ITvAirRulesApi Rules { get; }
     public ITvAirRecordingsApi Recordings { get; }
     public ITvAirRecordingFilesApi RecordingFiles { get; }
@@ -142,6 +151,7 @@ internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDispos
     public ITvAirPluginSelectionsApi PluginSelections { get; }
     public ITvAirExternalLookupApi ExternalLookup { get; }
     public ITvAirInternetAccessApi InternetAccess { get; }
+    public ITvAirLocalNetworkApi LocalNetwork { get; }
 
 
     private sealed class RuntimePathPickerApi : ITvAirPathPickerApi

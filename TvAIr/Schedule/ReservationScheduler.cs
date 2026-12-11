@@ -51,6 +51,7 @@ private readonly ReservationStore _store;
     private readonly UserEventLogService _userEvents;
     private readonly PluginTypedEventHub _typedEvents;
     private readonly RecordingResultStore _recordingResults;
+    private readonly RecordingResultPublicationService _recordingResultPublication;
     private readonly NormalEpgWaveOccupation _normalEpgWaveOccupation;
     private readonly ExternalTunerLeaseService _externalTuners;
 
@@ -265,6 +266,7 @@ private readonly ReservationStore _store;
         UserEventLogService userEvents,
         PluginTypedEventHub typedEvents,
         RecordingResultStore recordingResults,
+        RecordingResultPublicationService recordingResultPublication,
         NormalEpgWaveOccupation normalEpgWaveOccupation,
         ExternalTunerLeaseService externalTuners,
         ApplicationOperationGate applicationGate,
@@ -286,6 +288,7 @@ private readonly ReservationStore _store;
         _userEvents = userEvents;
         _typedEvents = typedEvents;
         _recordingResults = recordingResults;
+        _recordingResultPublication = recordingResultPublication;
         _normalEpgWaveOccupation = normalEpgWaveOccupation;
         _externalTuners = externalTuners;
         _applicationGate = applicationGate;
@@ -545,11 +548,8 @@ private readonly ReservationStore _store;
         Action<ReservationCancellationResult> recordResult, WithdrawalProtectionLabPermit? labPermit = null)
     {
         if (!ReferenceEquals(store, _store)) throw new InvalidOperationException("Cancellation store differs from allocation store.");
-        if (!_chainEditAdmission.TryEnterEdit(out var exclusion)) return;
-        using var admission = exclusion!;
-        var protection = ((IScheduledChainRuntimeProtectionSource)this).CaptureScheduledChainJoinRuntimeProtection(DateTime.Now);
-        if (!protection.ReadSucceeded) return;
-        var protectedIds = protection.ProtectedReservationIds.ToHashSet();
+        TryRunScheduledCancellation((protection,admission)=>{
+        var protectedIds=protection.ProtectedReservationIds.ToHashSet();
         if (labPermit is not null && !labPermit.TryDerive(store, protection, out protectedIds))
         {
             recordResult(new(false, "withdrawal_proof_rejected", selected.Id, Array.Empty<Reservation>(), false, 0));
@@ -563,6 +563,16 @@ private readonly ReservationStore _store;
             automaticSingle: true, protectedIds: protectedIds, labDecision: labPermit?.PersistDecision, labExpectedAffectedIds: labPermit?.ExpectedAffectedIds, labOperation: labPermit?.DurableOperation);
         if (!applied) recordResult(new(false, "cancel_scope_state_or_runtime_changed", selected.Id,
             Array.Empty<Reservation>(), false, 0));
+        });
+    }
+
+    internal bool TryRunScheduledCancellation(Action<ScheduledChainRuntimeProtectionSnapshot,IDisposable> apply)
+    {
+        if (!_chainEditAdmission.TryEnterEdit(out var exclusion)) return false;
+        using var admission = exclusion!;
+        var protection = ((IScheduledChainRuntimeProtectionSource)this).CaptureScheduledChainJoinRuntimeProtection(DateTime.Now);
+        if (!protection.ReadSucceeded) return false;
+        apply(protection,admission);return true;
     }
 
     internal void ExecuteEpgCaptureCommitCore(ReservationStore store, EpgStore epg,
@@ -886,7 +896,7 @@ private readonly ReservationStore _store;
             try
             {
                 var now = DateTime.Now;
-                var scheduled = _store.GetByStatus(ReservationStatus.Scheduled);
+                var scheduled = _store.GetLocalScheduledReservations();
                 var starting = _store.GetByStatus(ReservationStatus.Starting);
                 // release_contract: due monitorの同一500ms周期では、直前に取得したScheduled snapshotを
                 // EPG timeline gateにも共有する。判定正本を変えず、同じstatus全件SELECTの二重materializeだけを避ける。
@@ -1978,7 +1988,6 @@ private readonly ReservationStore _store;
         if (reservation.Status is not (ReservationStatus.Scheduled or ReservationStatus.Starting or ReservationStatus.Recording))
             throw new InvalidOperationException("Manual-stop reservation is no longer active.");
         command.PolicySnapshot = reservation.SnapshotForChainRequest();
-        command.PostEndMarginSeconds = Math.Max(0, _ini.PostEndMarginSeconds);
         command.SiblingStops = FindSameOccurrenceActiveSessionsForManualStop(reservation, command.ReservationId);
     }
 
@@ -2349,14 +2358,6 @@ private readonly ReservationStore _store;
             _log.Add("Scheduler", "Expire", $"過去予約掃除エラー: {ex.Message}");
         }
 
-        try
-        {
-            _store.PurgeExpiredManualStoppedOccurrences(now);
-        }
-        catch (Exception ex)
-        {
-            _log.Add("Scheduler", "ManualStopOccurrence", $"期限切れ抑止キー掃除エラー: {ex.Message}");
-        }
 
         // 1. 録画中セッションの健全性を先に確認する。
         //    予定終了より十分前に TvAIrEpgRec が消えている場合は、正常停止ルートを待たず中断として終端化する。
@@ -2467,7 +2468,7 @@ private readonly ReservationStore _store;
         await RecoverDueOrphanStartingReservationsAsync(now, ct).ConfigureAwait(false);
 
         var serviceAccessSnapshot = _serviceAccess.Capture();
-        var scheduled = OrderDueReservationsForTransportBatchLaunch(_store.GetByStatus(ReservationStatus.Scheduled)
+        var scheduled = OrderDueReservationsForTransportBatchLaunch(_store.GetLocalScheduledReservations()
             .Where(r => r.IsEnabled)
             .Where(r => serviceAccessSnapshot.IsOperationalForRecording(r, _tunerProfiles
                 .Where(t => string.Equals(t.Role, "Recording", StringComparison.OrdinalIgnoreCase)).ToArray()))
@@ -2503,16 +2504,6 @@ private readonly ReservationStore _store;
                 if (_activeSessions.ContainsKey(r.Id)) continue;
             }
 
-            if (_store.IsManualStoppedOccurrenceSuppressed(r))
-            {
-                var cancel = _store.TryFinalizeScheduledReservation(
-                    r.Id, r.DataVersion, ReservationStatus.Cancelled, "manual_stopped_occurrence_due_suppression");
-                if (cancel.Applied)
-                    _forceAllocationReevaluate = true;
-                _log.Add("REC_START_DECISION", $"R{r.Id}",
-                    $"result=SKIP reason=automatic_rerecord_after_manual_stop service={LogTextContract.TrimOrDash(r.ServiceName)} title={ReservationDisplayTitle(r.Title)} rawTitleBlank={ReservationTitleDisplayContract.RawBlankFlag(r.Title)} source={r.Source} ruleId={(r.SourceRuleId?.ToString() ?? "-")} start={r.StartTime:MM/dd HH:mm:ss} end={r.EndTime:MM/dd HH:mm:ss} rule=release_contract");
-                continue;
-            }
 
             // release_contract: 競合のままdue到達した予約は、録画開始内部へ入る前に
             // ユーザー運用ログ正本へ1予約1回だけ落とす。REC_FAILEDとは分離する。
@@ -2542,12 +2533,12 @@ private readonly ReservationStore _store;
 
                 if (disposition == ConflictedStartDisposition.TerminalConflict)
                 {
+                    if(!_store.FinalizeSkippedByConflictAtDue(r.Id,conflictTarget.DataVersion,conflictGroup,"tuner_limit_exceeded"))continue;
                     _userEvents.AddRecordingSkippedByConflict(
                         conflictTarget,
                         r.Id,
                         conflictGroup,
                         "tuner_limit_exceeded");
-                    _store.FinalizeSkippedByConflictAtDue(r.Id, conflictTarget.DataVersion, conflictGroup, "tuner_limit_exceeded");
                     _log.Add("REC_START_DECISION", $"R{r.Id}",
                         $"result=SKIP reason=conflict_due_user_event latestExists={latestExists} latestConflicted=True group={conflictGroup} terminalStatus=Failed userEvent=REC_SKIPPED_BY_CONFLICT " + FormatReservationForAudit(conflictTarget, "conflict_due_user_event"));
                     continue;
@@ -2624,7 +2615,7 @@ private readonly ReservationStore _store;
     private Task RunDuePreRecordEpgEntriesAsync(DateTime now, CancellationToken ct)
     {
         if (!SystemEpgResponsibilityPlanService.IsPreRecordEnabled(_ini)) return Task.CompletedTask;
-        var candidates = _store.GetByStatus(ReservationStatus.Scheduled)
+        var candidates = _store.GetLocalScheduledReservations()
             .Where(r => r.Source == ReservationSource.Epg)
             .Where(r => r.IsEnabled)
             .Where(IsPreRecordEpgEntry)
@@ -2706,6 +2697,7 @@ private readonly ReservationStore _store;
             return null;
         }
 
+        if(_store.ForLocalExecution(new[]{parent}).Count==0)return null;
         if (IsExpiredPreRecordEpgForParent(epg, parent, now))
         {
             _log.Add("PRE_REC_EPG_DUE_SCAN", $"R{epg.Id}",
@@ -3034,11 +3026,14 @@ private readonly ReservationStore _store;
         var channelSnapshot = _serviceAccess.Capture();
         var reservations = _store.GetAll();
         var occupancy = _allocationRoute?.GetPreRecordOccupancySnapshot(reservations, now) ?? reservations;
+        var unavailablePriorities = new HashSet<string>((IEnumerable<string>?)excludedTuners ?? Array.Empty<string>(), StringComparer.OrdinalIgnoreCase);
+        if (_allocationRoute is not null)
+            unavailablePriorities.UnionWith(_allocationRoute.GetOtherPreRecordPriorityNames(reservations, now, parent.Id));
         var candidates = PreRecordTunerSelection.Candidates(parent, now, probeEnd, now,
             _tunerPool.GetStatus(), occupancy, _ini.PreStartMarginSeconds, _ini.PostEndMarginSeconds,
             slot => ChannelServiceAccessSnapshot.SupportsGroup(slot.Group, normalizedGroup)
                 && _tunerProfiles.Any(t => string.Equals(t.Name, slot.Name, StringComparison.OrdinalIgnoreCase)
-                    && channelSnapshot.CanTune(t, parent)), excludedTuners);
+                    && channelSnapshot.CanTune(t, parent)), unavailablePriorities);
         TunerLease? claimed = null;
         foreach (var candidate in candidates)
         {
@@ -3254,7 +3249,7 @@ private readonly ReservationStore _store;
     {
         var systemNow = DateTime.Now;
         var now = _broadcastTimeReference.GetEffectivePreRecordNow(systemNow, out _);
-        var pending = _store.GetByStatus(ReservationStatus.Scheduled).Concat(_store.GetByStatus(ReservationStatus.Starting))
+        var pending = _store.GetLocalScheduledReservations().Concat(_store.GetByStatus(ReservationStatus.Starting))
             .Where(r => r.IsEnabled).Select(r => r.Id).ToHashSet();
         _preRecordConfirmations.Prune(pending);
         if (_ini.EpgPreRecordMinutes <= 0) return;
@@ -3296,6 +3291,18 @@ private readonly ReservationStore _store;
     // ─── 録画開始 ────────────────────────────────────────────────
 
 
+    private bool TrySettleRecordingStartAllocation(Reservation reservation, string stage)
+    {
+        var result = ReevaluateAndLog($"R{reservation.Id}:{stage}",
+            syncProgramRules: false, waitForActiveSingleFlight: true);
+        if (result is not null && !result.Deferred && !result.RetryRequired)
+            return true;
+
+        _log.Add("REC_START_DECISION", $"R{reservation.Id}",
+            $"result=DEFER reason=allocation_unsettled deferred={(result?.Deferred.ToString() ?? "unknown")} retryRequired={(result?.RetryRequired.ToString() ?? "unknown")} allocationReason={LogTextContract.TrimOrDash(result?.Reason)} stage={stage} nextTick=True action=do_not_claim_starting rule=common_allocation_start_barrier "
+            + FormatReservationForAudit(reservation, "allocation_barrier_unsettled"));
+        return false;
+    }
     private async Task<bool> StartRecordingAsync(Reservation r, CancellationToken ct)
     {
         // ORPHAN_STARTING_COMMON_ENTRY_INVARIANT:
@@ -3307,6 +3314,12 @@ private readonly ReservationStore _store;
             return false;
         r = recovered;
 
+        // Converge deferred topology before publishing this start owner. Once published,
+        // its not-yet-registered worker deliberately prevents chain edits. Keep the core
+        // barrier as well: a concurrent mutation must never be treated as settled.
+        if (!_recordingStartInProgress.ContainsKey(r.Id)
+            && !TrySettleRecordingStartAllocation(r, "BeforeStartOwner"))
+            return false;
         const string trigger = "normal_due";
         var owner = new RecordingStartOwnerEntry
         {
@@ -3785,16 +3798,6 @@ private readonly ReservationStore _store;
             return false;
         }
 
-        if (_store.IsManualStoppedOccurrenceSuppressed(r))
-        {
-            var cancel = _store.TryFinalizeScheduledReservation(
-                r.Id, r.DataVersion, ReservationStatus.Cancelled, "manual_stopped_occurrence_start_suppression");
-            if (cancel.Applied)
-                _forceAllocationReevaluate = true;
-            _log.Add("REC_START_DECISION", $"R{r.Id}",
-                $"result=SKIP reason=automatic_rerecord_after_manual_stop stage=start_request cancelApplied={cancel.Applied} cancelReason={LogTextContract.TrimOrDash(cancel.Reason)} dataVersion={cancel.PreviousDataVersion}->{cancel.CurrentDataVersion} " + FormatReservationForAudit(r, "manual_stop_suppressed"));
-            return false;
-        }
 
         _log.Add("REC_START_REQUEST", $"R{r.Id}", FormatReservationForAudit(r, "start_request"));
         _log.Add("RESERVATION_PIPELINE_AUDIT", $"R{r.Id}",
@@ -3831,12 +3834,13 @@ private readonly ReservationStore _store;
 
             if (disposition == ConflictedStartDisposition.TerminalConflict)
             {
+                if (!_store.FinalizeSkippedByConflictAtDue(r.Id, conflictTarget.DataVersion, group, "tuner_limit_exceeded"))
+                    return false;
                 _userEvents.AddRecordingSkippedByConflict(
                     conflictTarget,
                     r.Id,
                     group,
                     "tuner_limit_exceeded");
-                _store.FinalizeSkippedByConflictAtDue(r.Id, conflictTarget.DataVersion, group, "tuner_limit_exceeded");
                 _log.Add("REC_START_DECISION", $"R{r.Id}",
                     $"result=SKIP reason=conflict_still_true_before_start latestExists={latestExists} latestConflicted=True group={group} terminalStatus=Failed userEvent=REC_SKIPPED_BY_CONFLICT " + FormatReservationForAudit(conflictTarget, "conflict_start_suppressed"));
                 return false;
@@ -3867,16 +3871,8 @@ private readonly ReservationStore _store;
             }
         }
 
-        var allocationResult = ReevaluateAndLog(
-            $"R{r.Id}:BeforeStartClaim",
-            syncProgramRules: false,
-            waitForActiveSingleFlight: true);
-        if (allocationResult is null || allocationResult.Deferred || allocationResult.RetryRequired)
-        {
-            _log.Add("REC_START_DECISION", $"R{r.Id}",
-                $"result=DEFER reason=allocation_unsettled_after_before_start_claim deferred={(allocationResult?.Deferred.ToString() ?? "unknown")} retryRequired={(allocationResult?.RetryRequired.ToString() ?? "unknown")} allocationReason={LogTextContract.TrimOrDash(allocationResult?.Reason)} stage=allocation_barrier nextTick=True action=do_not_claim_starting rule=common_allocation_start_barrier " + FormatReservationForAudit(r, "allocation_barrier_unsettled"));
+        if (!TrySettleRecordingStartAllocation(r, "BeforeStartClaim"))
             return false;
-        }
 
         var allocated = _store.GetById(r.Id);
         if (allocated is null)
@@ -3979,7 +3975,7 @@ private readonly ReservationStore _store;
         // 実際の待機・取得はLaunchNewRecordingAsync内のWaitForFreeSlotByNameDetailedAsync / AcquireForRecordingByNameへ一本化する。
         // ここへgroup-wide timeoutを再導入すると、exact-tuner待機との二重待機と環境依存遅延が再発する。
 
-        return await LaunchNewRecordingAsync(r, group, ct).ConfigureAwait(false);
+        return await LaunchNewRecordingAsync(r, group, ct,startClaim.ExecutionLaunchClaim).ConfigureAwait(false);
     }
 
     // ─── 通常録画起動 ────────────────────────────────────────────
@@ -3987,7 +3983,8 @@ private readonly ReservationStore _store;
     private async Task<bool> LaunchNewRecordingAsync(
         Reservation r,
         string group,
-        CancellationToken ct)
+        CancellationToken ct,
+        ExecutionLaunchClaim? executionLaunchClaim = null)
     {
         var postEndMarginSeconds = SettingsDefaults.NormalizePostEndMarginSeconds(_ini.PostEndMarginSeconds);
         var basePlannedEnd = r.EndTime.AddSeconds(postEndMarginSeconds);
@@ -4298,7 +4295,7 @@ private readonly ReservationStore _store;
 
         var directStart = await TryStartRecordingWorkerRecordingAsync(
             r, group, lease, resolvedChannel, plannedEnd, postEndMarginSeconds, recordFolderForDiscovery, ct,
-            ReleaseTunerDeviceGateAfterOpen).ConfigureAwait(false);
+            ReleaseTunerDeviceGateAfterOpen,executionLaunchClaim).ConfigureAwait(false);
         var retryableStartupFailureObserved = directStart.RetryableStartupFailure;
         if (!directStart.Success && directStart.RetryableStartupFailure)
         {
@@ -4306,7 +4303,7 @@ private readonly ReservationStore _store;
                 $"result=RETRY reason={LogTextContract.TrimOrDash(directStart.FailureDetail)} attempt=2 maxAttempts=2 tuner={lease.Name} did={lease.Did} commonRoute=ALLOC_ROUTE/TUNER_ALLOC rule=worker_structured_start_contract");
             directStart = await TryStartRecordingWorkerRecordingAsync(
                 r, group, lease, resolvedChannel, plannedEnd, postEndMarginSeconds, recordFolderForDiscovery, ct,
-                ReleaseTunerDeviceGateAfterOpen).ConfigureAwait(false);
+                ReleaseTunerDeviceGateAfterOpen,executionLaunchClaim).ConfigureAwait(false);
             retryableStartupFailureObserved |= directStart.RetryableStartupFailure;
         }
         if (!directStart.Success)
@@ -4530,7 +4527,8 @@ private readonly ReservationStore _store;
         int postEndMarginSeconds,
         string recordFolder,
         CancellationToken ct,
-        Action<int, RecordingWorkerStartupObservation>? onTunerOpened = null)
+        Action<int, RecordingWorkerStartupObservation>? onTunerOpened = null,
+        ExecutionLaunchClaim? executionLaunchClaim = null)
     {
         if (resolvedChannel is null)
         {
@@ -4809,6 +4807,10 @@ private readonly ReservationStore _store;
             _log.Add("WORKER_FOCUS_BOUNDARY", $"R{r.Id}",
                 $"phase=record_start_before {TvAIr.Workers.WorkerFocusSnapshot.Capture()}");
 #endif
+            var executionDenied=_store.TryMarkExecutionLaunchAttempt(r.Id,executionLaunchClaim);
+            if(executionDenied is not null)
+                return new RecordingWorkerStartResult(false,0,outputPath,seconds,responsePath,stopSignalPath,progressPath,runtimeStatsPath,requestPath,
+                    "録画開始権が確定していません。",UserFailureCause:RecordingFailureCause.WorkerLaunchFailed);
             if (!process.Start())
             {
                 return new RecordingWorkerStartResult(false, 0, outputPath, seconds, responsePath, stopSignalPath, progressPath, runtimeStatsPath, requestPath, "TvAIrEpgRecの起動に失敗しました。",
@@ -6455,7 +6457,7 @@ private readonly ReservationStore _store;
 
         if (latestSuccessor.Status == ReservationStatus.Scheduled)
         {
-            var claim = _store.TryBeginRecordingStart(latestSuccessor.Id, latestSuccessor.DataVersion);
+            var claim = _store.TryBeginContinuousChainSegmentStart(latestSuccessor.Id, latestSuccessor.DataVersion, predecessorId);
             if (!claim.Applied)
             {
                 _log.Add("CHAIN_CONTINUOUS_CAPTURE_SINK_PREOPEN", $"R{predecessorId}",
@@ -6818,6 +6820,7 @@ private readonly ReservationStore _store;
             Drop = drop,
             Error = error,
             Scramble = scramble,
+            TargetServiceScramble = ParseQuality(outcome.OutputTargetMediaScrambledPackets),
             QualityDataAvailable = qualityAvailable,
             QualityCompleteness = qualityAvailable ? outcome.QualityCompleteness : "unavailable",
             QualitySource = qualityAvailable ? outcome.QualitySource : "Unavailable",
@@ -6849,7 +6852,7 @@ private readonly ReservationStore _store;
         catch { }
         RecordingResultUpsertOutcome? upsert = null;
         beforeExternalPublication?.Invoke();
-        try { upsert = StageAndStoreRecordingResult(committed,result,termination); } catch { }
+        try { upsert = _recordingResultPublication.StageAndStore(committed,result,termination); } catch { }
         if (upsert is null) return false; // Keep the committed receipt and artifacts for projection retry.
         if (upsert == RecordingResultUpsertOutcome.AppliedNewFinalized)
         {
@@ -8967,6 +8970,7 @@ private readonly ReservationStore _store;
                         Drop = drop,
                         Error = error,
                         Scramble = scramble,
+                        TargetServiceScramble = ParseQuality(recorderOutcome.OutputTargetMediaScrambledPackets),
                         QualityDataAvailable = qualityAvailable,
                         QualityCompleteness = qualityAvailable ? recorderOutcome.QualityCompleteness : "unavailable",
                         QualitySource = qualityAvailable ? recorderOutcome.QualitySource : "Unavailable",
@@ -9057,7 +9061,7 @@ private readonly ReservationStore _store;
                     RecordingResultUpsertOutcome? recordingResultOutcome = null;
                     try
                     {
-                        recordingResultOutcome = StageAndStoreRecordingResult(committedReservation,finalizedResultDto,terminationEvidence);
+                        recordingResultOutcome = _recordingResultPublication.StageAndStore(committedReservation,finalizedResultDto,terminationEvidence);
                         _log.Add("REC_STOP_RESULT_PROJECTION", $"R{rid}",
                             $"target=RecordingResultStore result={recordingResultOutcome.Value} terminalStatusCommitted=True finalStatus={finalStatus} rule=recording_result_projection_contract");
                     }
@@ -9256,27 +9260,6 @@ private readonly ReservationStore _store;
         return true;
     }
 
-    private RecordingResultUpsertOutcome StageAndStoreRecordingResult(Reservation reservation,
-        TvAirRecordingResultDto result,RecordingTerminationEvidence evidence)
-    {
-        // Commit termination evidence before the background publisher can observe this result.
-        // A failed save still stages delivery; a crash between save and staging is recovered
-        // from the file catalog and the persisted recording result.
-        try { return _recordingResults.Upsert(result,evidence); }
-        finally
-        {
-        _recordingResults.Files.StageFinalizedEvent(new TvAirEventDto
-        {
-            EventType=TvAirEventType.RecordingResultFinalized,
-            EntityId="recording:"+result.ReservationId,
-            EntityVersion=reservation.DataVersion,DataRevision=reservation.DataVersion,
-            ReservationId=result.ReservationId,ServiceName=reservation.ServiceName,
-            ProgramTitle=reservation.Title,Reservation=PluginTypedEventHub.ToSnapshot(reservation),
-            PluginBindings=_store.GetReservationPluginBindings(reservation.Id),RecordingResult=result
-        });
-        }
-    }
-
     // RecordingResultFinalized is both the terminal-result notification and the external file-read
     // handoff. For ordinary/exception stop paths, the owned TvAIrEpgRec process must no longer be
     // alive before ResultFinalized=true is persisted or the typed event is published.
@@ -9289,6 +9272,7 @@ private readonly ReservationStore _store;
     {
         if (!IsOwnedRecordingWorkerAlive(session))
         {
+            _store.ConfirmExecutionCaptureClosed(reservationId,true);
             _log.Add("RECORDING_RESULT_FINALIZED_BOUNDARY", $"R{reservationId}",
                 $"result=WORKER_RELEASED source={LogTextContract.TrimOrDash(source)} workerAlive=False path={LogTextContract.TrimOrDash(session.RecordingFilePath)} publicationPending=True rule=recording_result_finalized_file_release_contract");
             return true;
@@ -9299,6 +9283,7 @@ private readonly ReservationStore _store;
         await KillProcessTreeAsync(session.ProcessId, reservationId).ConfigureAwait(false);
 
         var stillAlive = IsOwnedRecordingWorkerAlive(session);
+        if(!stillAlive)_store.ConfirmExecutionCaptureClosed(reservationId,true);
         _log.Add("RECORDING_RESULT_FINALIZED_BOUNDARY", $"R{reservationId}",
             $"result={(stillAlive ? "BLOCKED" : "WORKER_RELEASED")} source={LogTextContract.TrimOrDash(source)} workerAlive={stillAlive} pid={session.ProcessId} path={LogTextContract.TrimOrDash(session.RecordingFilePath)} publicationPending={!stillAlive} rule=recording_result_finalized_file_release_contract");
         return !stillAlive;
@@ -9369,6 +9354,7 @@ private readonly ReservationStore _store;
             Drop = drop,
             Error = error,
             Scramble = scramble,
+            TargetServiceScramble = ParseQuality(outcome.OutputTargetMediaScrambledPackets),
             QualityDataAvailable = qualityAvailable,
             QualityCompleteness = qualityAvailable ? outcome.QualityCompleteness : "unavailable",
             QualitySource = qualityAvailable ? outcome.QualitySource : "Unavailable",
@@ -9392,7 +9378,7 @@ private readonly ReservationStore _store;
         RecordingResultUpsertOutcome? recordingResultOutcome = null;
         try
         {
-            recordingResultOutcome = StageAndStoreRecordingResult(reservation,result,evidence);
+            recordingResultOutcome = _recordingResultPublication.StageAndStore(reservation,result,evidence);
             _log.Add("REC_STOP_EXCEPTION_RESULT", $"R{rid}",
                 $"target=RecordingResultStore result={recordingResultOutcome.Value} rule=recording_result_projection_contract");
         }
@@ -9455,6 +9441,7 @@ private readonly ReservationStore _store;
             Drop = result.Drop,
             Error = result.Error,
             Scramble = result.Scramble,
+            TargetServiceScramble = result.TargetServiceScramble,
             QualityDataAvailable = result.QualityDataAvailable,
             QualityCompleteness = result.QualityCompleteness,
             QualitySource = result.QualitySource,
@@ -10123,7 +10110,7 @@ private readonly ReservationStore _store;
         try
         {
             var nearThreshold = now + NearStartReevaluateWindow;
-            hasNearStartReservation = _store.GetByStatus(ReservationStatus.Scheduled)
+            hasNearStartReservation = _store.GetLocalScheduledReservations()
                 .Any(r => r.IsEnabled && r.StartTime <= nearThreshold);
         }
         catch (Exception ex)
@@ -10209,7 +10196,7 @@ private readonly ReservationStore _store;
         // 狭いhorizon側が直後にClearできてしまうため、候補抽出と置換/消去を同じ正本へ集約する。
         var safetySeconds = RecordingTimelineEpgGateSafetySeconds;
         var horizon = now.AddSeconds(safetySeconds);
-        var scheduled = scheduledSnapshot ?? _store.GetByStatus(ReservationStatus.Scheduled);
+        var scheduled = _store.ForLocalExecution(scheduledSnapshot ?? _store.GetByStatus(ReservationStatus.Scheduled));
         var upcoming = BuildUpcomingRecordingsForEpgGate(scheduled, horizon);
         var targets = upcoming
             .Where(x => x.StartTime.AddSeconds(-_ini.PreStartMarginSeconds) <= horizon)
@@ -12226,3 +12213,4 @@ public readonly record struct StopRecordingRequestResult(bool Accepted, bool Pen
     public static StopRecordingRequestResult CreatePending(int id) => new(false, true, id, "録画停止処理中です。");
     public static StopRecordingRequestResult CreateFailed(int id) => new(false, false, id, "録画停止要求を開始できませんでした。");
 }
+

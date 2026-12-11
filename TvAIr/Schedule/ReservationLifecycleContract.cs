@@ -10,6 +10,10 @@ namespace TvAIr.Schedule;
 /// </summary>
 internal static class ReservationLifecycleContract
 {
+    internal static bool IsCancelledWithoutRecordingTimes(Reservation reservation)
+        => reservation.Status == ReservationStatus.Cancelled
+            && reservation.RecordingStartedAt is null && reservation.RecordingFinishedAt is null;
+
     internal static bool IsTerminal(ReservationStatus status)
         => status is ReservationStatus.Completed or ReservationStatus.Cancelled or ReservationStatus.Failed;
 

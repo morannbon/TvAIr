@@ -16,6 +16,8 @@ public sealed class NetworkUsageGate : IDisposable
 {
     private readonly object _gate = new();
     private CancellationTokenSource _networkEpoch = new();
+    private CancellationTokenSource _lanEpoch = new();
+    private int _lanEnabled;
     private int _enabled;
     private bool _disposed;
 
@@ -23,28 +25,47 @@ public sealed class NetworkUsageGate : IDisposable
     {
         ArgumentNullException.ThrowIfNull(settings);
         _enabled = settings.NetworkUsageEnabled ? 1 : 0;
+        _lanEnabled = settings.NetworkLanAccessEnabled ? 1 : 0;
         if (_enabled == 0) _networkEpoch.Cancel();
+        if (_lanEnabled == 0) _lanEpoch.Cancel();
     }
 
     public bool Enabled => Volatile.Read(ref _enabled) != 0;
+    public bool LanEnabled => Volatile.Read(ref _lanEnabled) != 0;
 
     public void Apply(bool enabled)
+    {
+        lock (_gate) ApplyPolicy(enabled, LanEnabled);
+    }
+
+    public void ApplyPolicy(bool enabled, bool lanEnabled)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (enabled == (_enabled != 0)) return;
-
-            if (!enabled)
+            if (enabled != (_enabled != 0))
             {
-                Volatile.Write(ref _enabled, 0);
-                _networkEpoch.Cancel();
-                return;
+                Volatile.Write(ref _enabled, enabled ? 1 : 0);
+                if (enabled) { _networkEpoch.Dispose(); _networkEpoch = new(); }
+                else _networkEpoch.Cancel();
             }
+            if (lanEnabled != (_lanEnabled != 0))
+            {
+                Volatile.Write(ref _lanEnabled, lanEnabled ? 1 : 0);
+                if (lanEnabled) { _lanEpoch.Dispose(); _lanEpoch = new(); }
+                else _lanEpoch.Cancel();
+            }
+        }
+    }
 
-            _networkEpoch.Dispose();
-            _networkEpoch = new CancellationTokenSource();
-            Volatile.Write(ref _enabled, 1);
+    public CancellationTokenSource CreateLocalNetworkLinkedCancellation(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_enabled == 0 || _lanEnabled == 0)
+                throw new OperationCanceledException("LAN usage is disabled.");
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _networkEpoch.Token, _lanEpoch.Token);
         }
     }
 
@@ -73,6 +94,8 @@ public sealed class NetworkUsageGate : IDisposable
             Volatile.Write(ref _enabled, 0);
             _networkEpoch.Cancel();
             _networkEpoch.Dispose();
+            _lanEpoch.Cancel();
+            _lanEpoch.Dispose();
         }
     }
 }

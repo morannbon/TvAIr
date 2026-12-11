@@ -18,7 +18,8 @@ public sealed class RecordingResultStore
     private readonly object gate = new();
     private readonly string filePath;
     private readonly LogRepository log;
-    private Dictionary<string, StoredRecordingResult> rows;
+    // Published dictionaries are complete snapshots; updates replace, never mutate, them.
+    private volatile Dictionary<string, StoredRecordingResult> rows;
     private bool loadFailed;
 
     public RecordingResultStore(Database database, LogRepository log)
@@ -29,6 +30,15 @@ public sealed class RecordingResultStore
         filePath = Path.Combine(database.DataDirectory, "recording-results.json");
         rows = Load();
     }
+
+    internal bool HasResultOrUnavailable(string reservationId)
+    {
+        if (!Monitor.TryEnter(gate)) return true;
+        try { return loadFailed || rows.ContainsKey(reservationId); }
+        finally { Monitor.Exit(gate); }
+    }
+
+    internal bool HasKnownResult(string reservationId) => rows.ContainsKey(reservationId);
 
     internal TvAirRecordingResultDto? GetFinalizedForFile(string reservationId, string path)
     {
@@ -218,7 +228,7 @@ public sealed class RecordingResultStore
             && entry.TryGetProperty(nameof(TvAirRecordingResultDto.ResultFinalized), out var finalized)
             && finalized.ValueKind is JsonValueKind.True or JsonValueKind.False;
 
-    private static bool IsSameRecordingOccurrence(TvAirRecordingResultDto existing, TvAirRecordingResultDto incoming)
+    internal static bool IsSameRecordingOccurrence(TvAirRecordingResultDto existing, TvAirRecordingResultDto incoming)
     {
         if (!string.Equals(existing.ReservationId, incoming.ReservationId, StringComparison.OrdinalIgnoreCase))
             return false;

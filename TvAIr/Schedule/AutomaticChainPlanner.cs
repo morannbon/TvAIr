@@ -1,4 +1,4 @@
-﻿using TvAIr.Core;
+using TvAIr.Core;
 
 namespace TvAIr.Schedule;
 
@@ -31,9 +31,19 @@ public static class AutomaticChainPlanner
             || added.Source == ReservationSource.Epg || added.StartTime <= now || added.EndTime <= added.StartTime)
             return Skip("added_reservation_unavailable");
         var active = reservations.Where(r => ChainReservationEligibilityContract.IsActivePredecessorStatus(r.Status)).ToArray();
-        // Terminal ancestors belong to saved topology but are never candidate recording owners.
-        var members = reservations.Where(r => ChainReservationEligibilityContract.IsActivePredecessorStatus(r.Status)
-            || r.Status is ReservationStatus.Completed or ReservationStatus.Failed or ReservationStatus.Cancelled).ToArray();
+        // Keep terminal history only when it is an ancestor of a live member.
+        // A cancelled/replaced tail is not a current branch and must not prevent
+        // a new reservation from joining its still-scheduled predecessor.
+        var memberIds = active.Select(r => r.Id).ToHashSet();
+        foreach (var row in active)
+        {
+            var cursor = row;
+            while (cursor.UserChainPreviousId is int previousId
+                && byId.TryGetValue(previousId, out var previous)
+                && memberIds.Add(previousId))
+                cursor = previous;
+        }
+        var members = reservations.Where(r => memberIds.Contains(r.Id)).ToArray();
         var children = members.Where(r => r.IsUserChain && r.UserChainPreviousId.HasValue)
             .GroupBy(r => r.UserChainPreviousId!.Value).ToDictionary(g => g.Key, g => g.ToArray());
         if (!allowExistingComponent && (added.IsUserChain || added.UserChainPreviousId.HasValue || added.UserChainRootId.HasValue

@@ -55,7 +55,7 @@ public sealed record ReservationAllocationRouteResult(
     bool RetryRequired = false,
     string Reason = "applied");
 
-public sealed class ReservationAllocationRouteService
+public sealed partial class ReservationAllocationRouteService
 {
     private sealed class FlightWaiter
     {
@@ -149,10 +149,11 @@ public sealed class ReservationAllocationRouteService
         return new(command,"accepted",!creator);
     }
 
+    internal bool CancelsSelectedProgramOnly => _ini.AutomaticChainRecordingEnabled || !_ini.UserChainRecordingEnabled;
     // Preview only. The command rechecks policy and SQLite scope inside this route.
     public IReadOnlyList<Reservation> GetReservationCancellationTargets(int id)
         => _store.GetReservationCancellationTargets(id,
-            _ini.AutomaticChainRecordingEnabled || !_ini.UserChainRecordingEnabled);
+            CancelsSelectedProgramOnly);
 
 
     private string EffectiveChainMode => _ini.LaterProgramPriority ? _ini.ChainReservationMode : ChainModeContract.Disabled;
@@ -653,9 +654,11 @@ public sealed class ReservationAllocationRouteService
         foreach (var command in request.TopologyCommands ?? Array.Empty<ReservationTopologyCommand>())
         {
             if (command is LabWithdrawalOperationCommand operation) operation.PrepareMode(_ini.AutomaticChainRecordingEnabled);
+            if (command is SourceCancellationFinalizeCommand sourceCancellation) sourceCancellation.PrepareMode(CancelsSelectedProgramOnly);
+            if (command is SourceCancellationRejectCommand sourceRejection) sourceRejection.PrepareMode(CancelsSelectedProgramOnly);
             if (command is ReservationCancellationCommand cancellation)
                 cancellation.PrepareCancellationPolicy(
-                    _ini.AutomaticChainRecordingEnabled || !_ini.UserChainRecordingEnabled);
+                    CancelsSelectedProgramOnly);
             var runtime = command.RequiresSchedulerContext
                 ? Resolve<ReservationScheduler>() ?? throw new InvalidOperationException("Reservation scheduler is unavailable.")
                 : null;
@@ -856,7 +859,8 @@ public sealed class ReservationAllocationRouteService
         if (request.RefreshPreRecordEpgEntries && !retryRequired)
         {
             var preRecordEntriesChanged = Resolve<EpgScheduler>()?.RefreshPreRecordEpgEntries() ?? false;
-            if (preRecordEntriesChanged && request.ReevaluateAllocations)
+            if (preRecordEntriesChanged && (request.ReevaluateAllocations
+                || request.TopologyCommands?.Any(c => c.RequiresDerivedProjectionAfterCommit) == true))
             {
                 var userChainPairs = _store.GetChainPredecessors();
                 var effectiveLater = _ini.LaterProgramPriority;
@@ -1008,7 +1012,9 @@ public sealed class ReservationAllocationRouteService
         => request.StopPreparationBarrier is null
             && request.TopologyCommands?.Any(c => c.RequiresAllocationAfterCommit) == true
                 ? request with { ReevaluateAllocations=true, RefreshPreRecordEpgEntries=true, RefreshWakeTask=true }
-                : request;
+                : request.TopologyCommands?.Any(c => c.RequiresDerivedProjectionAfterCommit) == true
+                    ? request with { RefreshPreRecordEpgEntries=true, RefreshWakeTask=true }
+                    : request;
 
     private void QueueFinalDerivedEffects(
         ReservationAllocationRouteRequest request,
@@ -1289,6 +1295,15 @@ public sealed class ReservationAllocationRouteService
     }
 
     internal IReadOnlyList<TunerSlotStatus> GetPreRecordTunerSlots() => _tunerPool.GetStatus();
+
+    internal IReadOnlySet<string> GetOtherPreRecordPriorityNames(IReadOnlyList<Reservation> rows, DateTime now, int parentId)
+    {
+        var planner = Resolve<SystemEpgResponsibilityPlanService>();
+        return planner is null ? new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+            : planner.ReadCommitted(() => planner.Build(rows, now).PreRecordResponsibilities
+                .Where(r => r.ParentReservationId != parentId).Select(r => r.PriorityName)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase));
+    }
 
     internal string? GetActivePreRecordTunerName(int id)
         => Resolve<ReservationScheduler>()?.GetActivePreRecordTunerName(id);

@@ -1,4 +1,4 @@
-﻿using System.Text.Json;
+using System.Text.Json;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using TvAIr.Core;
@@ -16,6 +16,7 @@ internal sealed class RecordingFileCatalogService(
 {
     private readonly ConcurrentDictionary<string,IDisposable> handoffs = new();
     private readonly ConcurrentDictionary<string,byte> queued = new();
+    private long releasedCursor;
     private static readonly DateTimeOffset HostStarted = new(Process.GetCurrentProcess().StartTime);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -54,8 +55,16 @@ internal sealed class RecordingFileCatalogService(
 
     internal void StageReleasedFiles()
     {
-        foreach(var (file,manifest) in results.Files.UnpublishedReleasedFiles())
+        var batch=results.Files.UnpublishedReleasedFiles(releasedCursor);
+        releasedCursor=batch.Count==0?0:batch[^1].File.Sequence;
+        var imports=new Dictionary<string,bool>(StringComparer.Ordinal);
+        foreach(var (file,manifest) in batch)
         {
+            if(manifest?.Import is {} import){
+                if(!imports.TryGetValue(import.ManifestId,out var complete))
+                    imports[import.ManifestId]=complete=reservations.IsExecutionImportComplete(import.ManifestId);
+                if(!complete)continue;
+            }
             var id=ParseId(file.ReservationId);
             var reservation=id>0?reservations.GetById(id):null;
             var finalizedForFile = results.GetFinalizedForFile(file.ReservationId, file.FilePath);
@@ -66,7 +75,7 @@ internal sealed class RecordingFileCatalogService(
                 && new DateTimeOffset(finished)>=HostStarted;
             if(results.Files.IsPublicationBaseline(file.Sequence) && !newlyTerminal)
             {
-                var historical=BuildEvent(file,manifest,reservation,finalizedForFile);
+                var historical=RecordingFileResultProjection.BuildEvent(file,manifest,reservation,finalizedForFile);
                 results.Files.StageFinalizedEvent(historical);
                 results.Files.CompletePublication(RecordingFileCatalog.PublicationKey(file.ReservationId,Path.GetFullPath(file.FilePath)));
                 continue;
@@ -77,63 +86,14 @@ internal sealed class RecordingFileCatalogService(
             // an exited Host are reconstructed from physical release evidence, never success guesses.
             if(finalizedForFile is null && manifest is not null && manifest.PhysicalResultJson is null && IsHostAlive(manifest.HostPid,manifest.HostStartTicks))
                 continue;
-            results.Files.StageFinalizedEvent(BuildEvent(file,manifest,reservation,finalizedForFile));
+            results.Files.StageFinalizedEvent(RecordingFileResultProjection.BuildEvent(file,manifest,reservation,finalizedForFile));
         }
-    }
-
-    private static TvAirEventDto BuildEvent(TvAirFinalizedRecordingFileDto file,RecordingFileManifest? manifest,
-        Reservation? reservation,TvAirRecordingResultDto? finalizedForFile)
-    {
-        var result=finalizedForFile ?? new TvAirRecordingResultDto
-        {
-            ReservationId=file.ReservationId,RecordingId=file.RecordingFileId,
-            ServiceName=file.ServiceName,EventTitle=file.ProgramTitle,
-            NetworkId=reservation?.NetworkId??0,TransportStreamId=reservation?.TransportStreamId??0,
-            ServiceId=reservation?.ServiceId??0,EventId=reservation?.EventId??0,
-            ScheduledStartTime=(manifest?.ScheduledStartTime ?? reservation?.ScheduledStartTime ?? reservation?.StartTime) is DateTime scheduled?new DateTimeOffset(scheduled):default,
-            ActualStartTime=reservation?.RecordingStartedAt is DateTime start?new DateTimeOffset(start):null,
-            Result="Failed",EndReason=file.EndReason,FilePath=file.FilePath,FileCreated=true,
-            ResourceReleaseState="catalog_file_release_verified",QualityCompleteness="unavailable",
-            QualitySource="Unavailable",ResultFinalized=true,Succeeded=false
-        };
-        if(manifest?.PhysicalResultJson is string physicalJson)
-        {
-            using var proof=JsonDocument.Parse(physicalJson);var body=proof.RootElement;
-            var success=body.GetProperty("success").GetBoolean();
-            var manualStop=file.EndReason=="manual_stop";
-            result=new TvAirRecordingResultDto
-            {
-                ReservationId=file.ReservationId,RecordingId=file.RecordingFileId,
-                ServiceName=file.ServiceName,EventTitle=file.ProgramTitle,
-                NetworkId=reservation?.NetworkId??0,TransportStreamId=reservation?.TransportStreamId??0,
-                ServiceId=reservation?.ServiceId??0,EventId=reservation?.EventId??0,
-                ScheduledStartTime=manifest.ScheduledStartTime is DateTime scheduledStart ? new DateTimeOffset(scheduledStart) : default,
-                ActualStartTime=body.GetProperty("startedAt").GetDateTimeOffset(),
-                ActualEndTime=body.GetProperty("endedAt").GetDateTimeOffset(),
-                Result=manualStop?"Stopped":success?"Completed":"Failed",EndReason=file.EndReason,
-                FilePath=file.FilePath,FileCreated=file.SizeBytes>0,
-                Drop=body.GetProperty("outputContinuityDrops").GetInt64(),
-                Error=body.GetProperty("outputContinuityErrors").GetInt64(),
-                Scramble=body.GetProperty("outputScrambledPackets").GetInt64(),
-                QualityDataAvailable=true,QualityCompleteness="complete",QualitySource="WorkerPhysicalFile",
-                ResourceReleaseState="catalog_file_release_verified",ResultFinalized=true,Succeeded=success&&!manualStop
-            };
-        }
-        return new TvAirEventDto
-        {
-            EventType=TvAirEventType.RecordingResultFinalized,
-            EntityId="recording-file:"+file.RecordingFileId,ReservationId=file.ReservationId,
-            EntityVersion=reservation?.DataVersion??0,DataRevision=reservation?.DataVersion??0,
-            ServiceName=file.ServiceName,ProgramTitle=file.ProgramTitle,
-            Reservation=reservation is null?null:PluginTypedEventHub.ToSnapshot(reservation),
-            PluginBindings=file.PluginBindings,RecordingResult=result
-        };
     }
 
     internal void PublishReady()
     {
         if(lifetime.ApplicationStopping.IsCancellationRequested)return;
-        var pending=results.Files.PendingPublications();
+        var pending=new RecordingResultPublicationService(results,reservations).TakeLocalPublications();
         // Acquire every pending handoff before dispatch can release the predecessor guard.
         foreach(var item in pending)
             handoffs.GetOrAdd(item.Key,key=>
@@ -149,12 +109,13 @@ internal sealed class RecordingFileCatalogService(
             var file=string.IsNullOrWhiteSpace(item.Path)?null:results.Files.FindReleased(item.Path);
             if(result.FileCreated==true && file is null)continue;
             var physicalManifest=file is null?null:results.Files.ReleasedManifest(file.RecordingFileId);
-            if(file is not null && physicalManifest is {PhysicalResultJson:not null} manifest)
-                result=BuildEvent(file,manifest,reservations.GetById(ParseId(file.ReservationId)),null).RecordingResult!;
+            if(physicalManifest?.Import is {} import&&!reservations.IsExecutionImportComplete(import.ManifestId))continue;
+            if(file is not null && physicalManifest is not null && (physicalManifest.PhysicalResultJson is not null || physicalManifest.Import is not null))
+                result=RecordingFileResultProjection.BuildEvent(file,physicalManifest,reservations.GetById(ParseId(file.ReservationId)),null).RecordingResult!;
             // Keep an existing reservation-level result immutable when another physical file
             // from the same reservation is announced. The file catalog is the multi-file authority.
             var existing=results.Get(result.ReservationId);
-            if(physicalManifest?.PhysicalResultJson is null && (existing?.ResultFinalized!=true || string.Equals(existing.FilePath,result.FilePath,StringComparison.OrdinalIgnoreCase)))
+            if(physicalManifest?.PhysicalResultJson is null && physicalManifest?.Import is null && (existing?.ResultFinalized!=true || string.Equals(existing.FilePath,result.FilePath,StringComparison.OrdinalIgnoreCase)))
                 results.Upsert(result);
             if(!queued.TryAdd(item.Key,0))continue;
             try

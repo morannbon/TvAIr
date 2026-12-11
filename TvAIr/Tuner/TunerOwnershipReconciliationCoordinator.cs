@@ -139,7 +139,7 @@ public sealed class TunerOwnershipReconciliationCoordinator
     {
         var pool = _tunerPool.GetStatus().Where(slot => slot.UsageKind != TunerUsageKind.Free).ToList();
         var recording = _recording.GetActiveRecordingSessions();
-        var epg = _epg.GetActiveEpgWorkerSnapshots();
+        var epg = _epg.GetActiveEpgWorkerSnapshots().Where(x => !x.PhysicalOwnershipCompleted).ToList();
         var viewer = _viewer.GetActiveLeases();
 
         var owners = new List<OwnershipProjection>(recording.Count + epg.Count + viewer.Count);

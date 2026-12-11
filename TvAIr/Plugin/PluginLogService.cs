@@ -10,11 +10,13 @@ namespace TvAIr.Plugin;
 internal sealed class PluginLogService
 {
     private readonly LogRepository _log;
+    private readonly UserEventLogService _userEvents;
     private readonly string _pluginId;
     private readonly string _pluginDisplayName;
 
-    public PluginLogService(LogRepository log, string pluginId, string? pluginDisplayName = null)
+    public PluginLogService(LogRepository log, UserEventLogService userEvents, string pluginId, string? pluginDisplayName = null)
     {
+        _userEvents=userEvents??throw new ArgumentNullException(nameof(userEvents));
         _log = log ?? throw new ArgumentNullException(nameof(log));
         _pluginId = PluginIdentity.Normalize(pluginId, "plugin");
         _pluginDisplayName = string.IsNullOrWhiteSpace(pluginDisplayName)
@@ -31,6 +33,9 @@ internal sealed class PluginLogService
         var normalizedCategory = string.IsNullOrWhiteSpace(category) ? "Plugin" : category.Trim();
         _log.Add(normalizedCategory, _pluginDisplayName, $"[{normalizedLevel}] {message ?? string.Empty}");
     }
+
+    public void WriteOperational(TvAirOperationalLogDto entry)
+        =>_userEvents.AddPluginOperation(_pluginId,_pluginDisplayName,entry);
 
     public void AddTimeline(string? title, string? message)
         => _log.Add("PLUGIN_TIMELINE", title ?? string.Empty, $"plugin={_pluginId} {message ?? string.Empty}");

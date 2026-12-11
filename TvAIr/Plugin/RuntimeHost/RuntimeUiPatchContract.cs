@@ -8,6 +8,16 @@ using TvAIrPlugin.Runtime;
 /// </summary>
 internal static class RuntimeUiPatchContract
 {
+    internal static string ResolveActionResponseMode(string requested,bool refresh,TvAIrPlugin.Runtime.RuntimeUiKind? kind,
+        TvAIrPlugin.Windows.PluginWindowRefreshMode? declared=null, bool patchFailed=false)
+    {
+        if(!refresh||kind==TvAIrPlugin.Runtime.RuntimeUiKind.Page)return requested;
+        if(declared==TvAIrPlugin.Windows.PluginWindowRefreshMode.None)return "refreshWindow";
+        if(requested.Equals("patchWindow",StringComparison.OrdinalIgnoreCase))
+            return patchFailed ? "hostHandled" : requested;
+        return requested.Equals("hostHandled",StringComparison.OrdinalIgnoreCase)||requested.Equals("noContent",StringComparison.OrdinalIgnoreCase)||requested.Equals("toolWindow",StringComparison.OrdinalIgnoreCase)
+            ?requested:"refreshWindow";
+    }
     internal static bool ShouldApplyActionPatches(string responseMode, bool refreshRequested, int patchCount,
         TvAIrPlugin.Windows.PluginWindowRefreshMode? declaredMode)
         => (!refreshRequested && patchCount > 0)

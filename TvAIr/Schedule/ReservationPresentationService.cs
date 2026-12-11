@@ -48,7 +48,8 @@ public sealed class ReservationPresentationService
             {
                 var reservations = _store.GetAll();
                 var projection = BuildSystemEpgVisibleProjection(reservations);
-                var visible = reservations.Where(r => r.Source != ReservationSource.Epg).ToList();
+                var visible = reservations.Where(r => r.Source != ReservationSource.Epg
+                    && _store.IsVisibleReservation(r)).ToList();
                 visible.AddRange(projection.Rows
                     .OrderBy(r => r.StartTime)
                     .ThenBy(r => ResolveRecordingTunerOrder(projection.RecordingTuners, projection.PriorityNames.TryGetValue(r.Id, out var priority) ? priority : r.TunerName))
@@ -359,6 +360,7 @@ public sealed class ReservationPresentationService
                 items.Add(new ReservationPresentationItem
                 {
                     Id = r.Id,
+                    DataVersion = r.DataVersion,
                     NetworkId = r.NetworkId,
                     TransportStreamId = r.TransportStreamId,
                     ServiceId = r.ServiceId,
@@ -597,6 +599,7 @@ public sealed class ReservationPresentationService
 
 public sealed class ReservationPresentationItem
 {
+    public long DataVersion { get; set; }
     public int Id { get; set; }
     public ushort NetworkId { get; set; }
     public ushort TransportStreamId { get; set; }

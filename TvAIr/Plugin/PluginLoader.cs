@@ -33,6 +33,7 @@ internal sealed class PluginLoader : IHostedService
     private readonly LogPresentationStore _logPresentationStore;
     private readonly PluginScopedServiceFactory _pluginScopedServices;
     private readonly PluginReadModelSource _pluginReadModels;
+    private readonly PluginReservationPresentationHost _reservationPresentation;
     private readonly ChannelServiceAccessPolicy _serviceAccess;
     private readonly PluginReservationOperationService _pluginReservationOperations;
     private readonly PluginReservationPlanningService _pluginReservationPlanning;
@@ -61,6 +62,7 @@ internal sealed class PluginLoader : IHostedService
     private readonly ReservationScheduler _reservationScheduler;
     private readonly PluginManagedExternalLookupHost _externalLookupHost;
     private readonly PluginInternetAccessGate _internetAccessGate;
+    private readonly NetworkUsageGate _networkUsage;
     private readonly PluginExternalJobHost _externalJobHost;
     private readonly PluginPowerInhibitionHost _powerInhibitionHost;
     private readonly List<(ITvAirRuntimeCapabilityPlugin Plugin, string PluginId)> _loadedRuntimeCapabilities = new();
@@ -79,6 +81,7 @@ internal sealed class PluginLoader : IHostedService
         LogPresentationStore logPresentationStore,
         PluginScopedServiceFactory pluginScopedServices,
         PluginReadModelSource pluginReadModels,
+        PluginReservationPresentationHost reservationPresentation,
         ChannelServiceAccessPolicy serviceAccess,
         PluginReservationOperationService pluginReservationOperations,
         PluginReservationPlanningService pluginReservationPlanning,
@@ -107,6 +110,7 @@ internal sealed class PluginLoader : IHostedService
         ReservationScheduler reservationScheduler,
         PluginManagedExternalLookupHost externalLookupHost,
         PluginInternetAccessGate internetAccessGate,
+        NetworkUsageGate networkUsage,
         PluginExternalJobHost externalJobHost)
     {
         EnsurePluginSdkResolver();
@@ -118,6 +122,7 @@ internal sealed class PluginLoader : IHostedService
         _logPresentationStore = logPresentationStore;
         _pluginScopedServices = pluginScopedServices;
         _pluginReadModels = pluginReadModels;
+        _reservationPresentation = reservationPresentation;
         _serviceAccess = serviceAccess;
         _pluginReservationOperations = pluginReservationOperations;
         _pluginReservationPlanning = pluginReservationPlanning;
@@ -146,6 +151,7 @@ internal sealed class PluginLoader : IHostedService
         _reservationScheduler = reservationScheduler;
         _externalLookupHost = externalLookupHost;
         _internetAccessGate = internetAccessGate;
+        _networkUsage = networkUsage;
         _externalJobHost = externalJobHost;
         _powerInhibitionHost = new PluginPowerInhibitionHost(log);
     }
@@ -277,9 +283,8 @@ internal sealed class PluginLoader : IHostedService
 
             var descriptor = plugin.Descriptor;
             ValidateRuntimeUiDescriptor(descriptor, plugin is ITvAirRuntimeUiPlugin);
-            var pluginId = _pluginScopedServices.NormalizePluginId(
-                descriptor.PluginId,
-                Path.GetFileNameWithoutExtension(fileName));
+            var pluginId = PluginIdentity.RequireOwnerId(descriptor.PluginId);
+            using var registration = _registry.BeginRuntimeRegistration(plugin, pluginId);
 
             var resolvedPermissions = PluginPermissionResolver.Resolve(
                 descriptor.RequiredPermissions ?? Array.Empty<PluginPermission>());
@@ -291,6 +296,7 @@ internal sealed class PluginLoader : IHostedService
                 _projectionReservationSync,
                 _logPresentationStore,
                 _pluginReadModels,
+                _reservationPresentation,
                 _serviceAccess,
                 _pluginReservationOperations,
                 _pluginReservationPlanning,
@@ -317,6 +323,7 @@ internal sealed class PluginLoader : IHostedService
                 _reservationScheduler,
                 _externalLookupHost,
                 _internetAccessGate,
+                _networkUsage,
                 _externalJobHost,
                 _powerInhibitionHost,
                 pluginId,
@@ -324,7 +331,7 @@ internal sealed class PluginLoader : IHostedService
                 PluginsDirectory,
                 resolvedPermissions);
 
-            var context = new PluginRuntimeContext(hostApiContext, descriptor, type.Assembly, _log, _pluginScopedServices, resolvedPermissions, _pathPickerHost,
+            var context = new PluginRuntimeContext(hostApiContext, descriptor, type.Assembly, _log, _pluginScopedServices, pluginId, resolvedPermissions, _pathPickerHost,
                 viewerSessionId =>
                 {
                     var active = _externalTuners.GetActiveLeases();
@@ -343,7 +350,7 @@ internal sealed class PluginLoader : IHostedService
             }
             _runtimeContexts.Add(context);
             _loadedRuntimeCapabilities.Add((plugin, pluginId));
-            _registry.RegisterRuntime(plugin);
+            registration.Commit();
             var themeModes = string.Join(",", (descriptor.UiDefinitions ?? Array.Empty<RuntimeUiDefinition>())
                 .Select(ui => $"{ui.UiDefinitionId}:{ui.ThemeUpdateMode}"));
             var themeHandlers = string.Join(",", (descriptor.UiDefinitions ?? Array.Empty<RuntimeUiDefinition>())

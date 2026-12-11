@@ -51,6 +51,27 @@ public sealed class UserEventLogService
     }
 
 
+    public void AddPluginOperation(string pluginId,string pluginName,TvAirOperationalLogDto entry)
+    {
+        ArgumentNullException.ThrowIfNull(entry);
+        if(!Enum.IsDefined(entry.Outcome)||!Regex.IsMatch(entry.Code??"",@"\A[A-Za-z][A-Za-z0-9_]{0,63}\z")
+            ||string.IsNullOrWhiteSpace(entry.Message)||entry.Message.Length>256||entry.Target is null||entry.Target.Length>128
+            ||entry.Detail is null||entry.Detail.Length>2048)throw new ArgumentException("Invalid operational log.");
+        var owner=TvAIr.Plugin.PluginIdentity.RequireOwnerId(pluginId);
+        var outcome=entry.Outcome switch{
+            TvAirOperationalLogOutcome.Unavailable=>UserLogOutcomes.Unavailable,
+            TvAirOperationalLogOutcome.Waiting=>new UserLogOutcome("INFO","WAITING","Waiting","NoAction"),
+            _=>UserLogOutcomes.Success};
+        string operation=Guid.NewGuid().ToString("N");
+        Add(new UserEventLogEntry{
+            Severity=outcome.Severity,Category="プラグイン",Result=outcome.Result,
+            Target=NormalizeOperationText(pluginName)+(entry.Target.Length==0?"":" / "+NormalizeOperationText(entry.Target)),
+            Message=NormalizeOperationText(entry.Message),Code="PLUGIN_OPERATION",TraceId=operation,OperationId=operation,
+            StoryContext="PluginOperation",Origin="Plugin:"+owner,Trigger="PluginApi",StoryRole=outcome.StoryRole,
+            TargetKind="プラグイン",Actionability=outcome.Actionability,
+            DetailsJson=JsonSerializer.Serialize(new{pluginId=owner,operationCode=entry.Code,detail=entry.Detail})});
+    }
+
     public void Add(UserEventLogEntry entry)
     {
         lock (gate)
@@ -217,7 +238,7 @@ public sealed class UserEventLogService
     }
 
 
-    public void AddReservationAdded(Reservation reservation, int reservationId, DateTime? createdAt = null)
+    public void AddReservationAdded(Reservation reservation, int reservationId, DateTime? createdAt = null, string? keywordMatchEvidence = null)
     {
         if (!ShouldEmitReservationOperation(reservation)) return;
         // ユーザー明示チェーン予約は通常の「予約追加」に潰さず、
@@ -248,7 +269,10 @@ public sealed class UserEventLogService
             Actionability = "NoAction",
             ReservationSource = route.ReservationSourceLabel,
             ProgramTitle = title,
-            Detail = BuildDirectReservationDetail(reservation, reservationId, route)
+            Detail = BuildDirectReservationDetail(reservation, reservationId, route),
+            DetailsJson = reservation.Source == ReservationSource.Keyword && !string.IsNullOrWhiteSpace(keywordMatchEvidence)
+                ? JsonSerializer.Serialize(new { reason = keywordMatchEvidence })
+                : "{}"
         });
     }
 
@@ -1719,7 +1743,7 @@ public sealed class UserEventLogService
                    OR code LIKE '%DROP%'
                    OR code LIKE '%QUALITY%'
                    OR code IN ('VIEWER_PROCESS_LOST', 'PLUGIN_WARN', 'PLUGIN_LOAD_OK')
-                   OR (category = 'プラグイン' AND result = 'OK')
+                   OR (category = 'プラグイン' AND result = 'OK' AND code <> 'PLUGIN_OPERATION')
                    OR (category = 'EPG' AND code NOT IN ('EPG_RUN_START', 'EPG_RUN_OK', 'EPG_RUN_BLOCKED', 'EPG_RUN_FAILED', 'EPG_RUN_CANCELLED'))
                    OR (category = '録画' AND code IN ('REC_START_OK', 'REC_END_OK') AND message LIKE '%EPG確認%');
                 """;

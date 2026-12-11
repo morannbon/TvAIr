@@ -10,13 +10,13 @@ internal static class ManualStopOccurrencePolicy
         if (a.NetworkId != b.NetworkId || a.TransportStreamId != b.TransportStreamId || a.ServiceId != b.ServiceId)
             return false;
 
+        var overlaps = a.StartTime < b.EndTime && b.StartTime < a.EndTime;
         if (a.EventId != 0 && b.EventId != 0 && a.EventId == b.EventId)
-            return true;
+            return overlaps;
 
         var exactTime = a.StartTime == b.StartTime && a.EndTime == b.EndTime;
         if (exactTime) return true;
 
-        var overlaps = a.StartTime < b.EndTime && b.StartTime < a.EndTime;
         if (!overlaps) return false;
 
         return string.Equals(NormalizeTitleForOccurrenceCompare(a.Title), NormalizeTitleForOccurrenceCompare(b.Title), StringComparison.OrdinalIgnoreCase);
