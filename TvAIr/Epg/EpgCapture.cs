@@ -1547,7 +1547,7 @@ public sealed class EpgCapture
         bool preTuneKeepWorkerUntilSafetyCeiling = false,
         PreRecordProbeExecutionContract? preRecordExecutionContract = null,
         Func<EpgWorkerLaunchResult, bool>? bindStartedProcessOwnership = null,
-        Func<EpgWorkerLaunchResult, string, Task<bool>>? retireUnreadyStartupAsync = null)
+        Func<EpgWorkerLaunchResult, string, Func<bool>?, Task<bool>>? retireUnreadyStartupAsync = null)
     {
         // EPGも録画/視聴と同じ物理デバイス開始契約へ統合する。
         // lease管理やDID選択はTunerPoolの責務のまま変更せず、ここでは
@@ -1635,8 +1635,18 @@ public sealed class EpgCapture
             // exact attemptの停止・exit確認を行う。killが必要でも既保持gateを再取得せず、
             // owner taskを有限収束させてからこのusing scopeを抜ける。安全にkill対象を証明できない場合だけ
             // Process drain barrierへ引き渡し、次Enterを実process exitまで待たせる。固定settle delayは使わない。
+            // Only a live, owned normal EPG attempt may recover before its first stop signal.
+            var readyBeforeStop = false;
+            bool RecheckReady() => readyBeforeStop = CanContinueEpgStartup(launch, ct);
             var retired = retireUnreadyStartupAsync is not null
-                && await retireUnreadyStartupAsync(launch, startup.Result).ConfigureAwait(false);
+                && await retireUnreadyStartupAsync(launch, startup.Result,
+                    !isPreRecordCheck && startup.Result == "TIMEOUT" ? RecheckReady : null).ConfigureAwait(false);
+            if (readyBeforeStop)
+            {
+                Log("EPG_DEVICE_START_BOUNDARY", $"TS{group.TsId}",
+                    $"worker={workerName} pid={launch.ProcessId} group={group.Group} result=READY stage=tsvariant_begin action=ready_before_stop");
+                return launch;
+            }
             if (!retired && launch.ProcessId > 0)
             {
                 // owner identityが確定できずその場でkillできない場合でも、Process handleをdrain barrierへ登録する。
@@ -1652,6 +1662,8 @@ public sealed class EpgCapture
             return launch with
             {
                 Success = false,
+                OpenTunerRejected = startup.Result == "FAILED"
+                    && NormalizeEpgWorkerProgressStage(startup.Stage).Equals("tsvariant_open_tuner", StringComparison.OrdinalIgnoreCase),
                 Message = $"EPG worker startup did not reach READY: result={startup.Result} stage={startup.Stage}"
             };
         }
@@ -1677,27 +1689,9 @@ public sealed class EpgCapture
         {
             ct.ThrowIfCancellationRequested();
 
-            if (TryReadWorkerProgressSnapshot(launch.ProgressPath, out var stages))
-            {
-                foreach (var (stage, message) in stages)
-                {
-                    if (!string.IsNullOrWhiteSpace(stage))
-                        lastStage = stage;
-
-                    // TvAIrEpgRec routes BonDriver/TS runtime progress through the common route and
-                    // prefixes those stages with "common_route_". Normalize only for boundary
-                    // classification so the host observes the actual TS-read start/failure contract
-                    // without depending on whether the progress came directly from the TS runtime
-                    // or through the common-route facade.
-                    var boundaryStage = NormalizeEpgWorkerProgressStage(stage);
-
-                    if (string.Equals(boundaryStage, "tsvariant_begin", StringComparison.OrdinalIgnoreCase))
-                        return ("READY", stage, (int)started.ElapsedMilliseconds);
-
-                    if (IsTerminalEpgStartupFailureStage(boundaryStage, message))
-                        return ("FAILED", stage, (int)started.ElapsedMilliseconds);
-                }
-            }
+            var observed = ReadEpgStartupBoundary(launch.ProgressPath, ref lastStage);
+            if (observed is not null)
+                return (observed, lastStage, (int)started.ElapsedMilliseconds);
 
             try
             {
@@ -1715,8 +1709,43 @@ public sealed class EpgCapture
 
         Log("EPG_DEVICE_START_BOUNDARY", $"TS{group.TsId}",
             $"worker={workerName} pid={launch.ProcessId} group={group.Group} result=TIMEOUT lastStage={SafeLogValue(lastStage)} timeoutMs={startupTimeoutMs} " +
-            "action=release_gate_without_fixed_settle_delay rule=epg_worker_device_start_contract");
+            "action=check_owned_worker_before_retirement rule=epg_worker_device_start_contract");
         return ("TIMEOUT", lastStage, startupTimeoutMs);
+    }
+
+    private static string? ReadEpgStartupBoundary(string? progressPath, ref string lastStage)
+    {
+        if (TryReadWorkerProgressSnapshot(progressPath, out var stages))
+        {
+            foreach (var (stage, message) in stages)
+            {
+                if (!string.IsNullOrWhiteSpace(stage))
+                    lastStage = stage;
+
+                // TvAIrEpgRec routes BonDriver/TS runtime progress through the common route and
+                // prefixes those stages with "common_route_". Normalize only for boundary
+                // classification so the host observes the actual TS-read start/failure contract
+                // without depending on whether the progress came directly from the TS runtime
+                // or through the common-route facade.
+                var boundaryStage = NormalizeEpgWorkerProgressStage(stage);
+
+                if (string.Equals(boundaryStage, "tsvariant_begin", StringComparison.OrdinalIgnoreCase))
+                    return "READY";
+
+                if (IsTerminalEpgStartupFailureStage(boundaryStage, message))
+                    return "FAILED";
+            }
+        }
+        return null;
+    }
+
+    private static bool CanContinueEpgStartup(EpgWorkerLaunchResult launch, CancellationToken ct)
+    {
+        var stage = string.Empty;
+        return ReadEpgStartupBoundary(launch.ProgressPath, ref stage) == "READY"
+            && !ct.IsCancellationRequested
+            && !string.IsNullOrWhiteSpace(launch.StopSignalPath)
+            && !File.Exists(launch.StopSignalPath);
     }
 
     private static bool TryReadWorkerProgressSnapshot(
@@ -2018,7 +2047,8 @@ public sealed class EpgCapture
         ActiveEpgWorkerTask ownerState,
         long expectedAttemptGeneration,
         TimeSpan? gracefulTimeout = null,
-        bool deviceGateAlreadyHeld = false)
+        bool deviceGateAlreadyHeld = false,
+        Func<bool>? recheckReady = null)
     {
         if (!launch.Success || launch.ProcessId <= 0) return false;
 
@@ -2051,6 +2081,7 @@ public sealed class EpgCapture
 
         if (identity == EpgWorkerProcessIdentityState.Match)
         {
+            if (recheckReady?.Invoke() == true) return false;
             Log("EPG_CANCEL_PROCESS_STOP_REQUEST", $"TS{group.TsId}",
                 $"pid={pid} worker={workerName} phase={SafeLog(phase)} route=TvAIrEpgRec reason={SafeLog(reason)} rule=epg_worker_route_contract");
             RequestTvAIrEpgRecStopOrKill(launch, workerName, group, reason);
@@ -2105,7 +2136,6 @@ public sealed class EpgCapture
     private async Task<int> CaptureGroupAsync(TsGroup group, int pass, CancellationToken ct, bool isPreRecordCheck, ActiveEpgWorkerTask workerTaskState, int? maxCaptureSeconds, PreRecordProbeExecutionContract? preRecordExecutionContract = null, string? preferredRecordingTunerName = null, string? preTuneChainPosition = null, string? preTuneAction = null, bool preTuneKeepWorkerUntilSafetyCeiling = false, bool preRecordProbeSnapshotOnly = false, ConcurrentBag<EpgEvent>? preRecordEvents = null, Action<PreRecordProbeResult>? onPreRecordProbeCompleted = null, Action? releaseWorkerAdmission = null, Func<CancellationToken, Task>? reacquireWorkerAdmissionAsync = null, TunerLease? preclaimedPreRecordLease = null, Action? onPreclaimedLeaseAttached = null)
     {
         var workerName  = $"{group.Group}-{group.TsId}";
-        var tsFile      = BuildTsFilePath(group);
         runtimeEpgDepthOverride = NormalizeDepth(effectiveEpgDepth);
         var serviceCount = group.Targets.Count;
         var durationPlan = EpgDurationPolicy.Create(
@@ -2129,6 +2159,7 @@ public sealed class EpgCapture
         // release_contract: worker起動成功だけを取得成功とみなさない。
         // TS未生成/no_ts_file は局所再試行し、最終的に output lifecycle reason を確定させる。
         var maxAttempts = isPreRecordCheck ? 1 : 2;
+        string? rejectedTuner = null;
 
         if (isPreRecordCheck)
         {
@@ -2159,6 +2190,7 @@ public sealed class EpgCapture
                     $"result=REACQUIRED worker={workerName} attempt={attempt}/{maxAttempts} group={group.Group} action=retry_within_group_capacity rule=epg_worker_transition_contract");
             }
 
+            var tsFile = BuildTsFilePath(group, attempt);
             var effectiveWait = waitSec;
             if (isPreRecordCheck && preRecordExecutionContract is not null)
             {
@@ -2197,7 +2229,7 @@ public sealed class EpgCapture
             }
             else
             {
-                lease = await AcquireEpgLeaseWithShortWaitAsync(group, plannedEnd, workerName, ct, isPreRecordCheck, workerTaskState.RunId, isPreRecordCheck ? preferredRecordingTunerName : null);
+                lease = await AcquireEpgLeaseWithShortWaitAsync(group, plannedEnd, workerName, ct, isPreRecordCheck, workerTaskState.RunId, isPreRecordCheck ? preferredRecordingTunerName : null, rejectedTuner);
             }
             if (lease is null)
             {
@@ -2318,7 +2350,7 @@ public sealed class EpgCapture
                     preTuneKeepWorkerUntilSafetyCeiling,
                     preRecordExecutionContract,
                     BindStartedProcessOwnership,
-                    async (unreadyLaunch, startupResult) => await StopAndRetireActiveEpgWorkerAsync(
+                    async (unreadyLaunch, startupResult, recheckReady) => await StopAndRetireActiveEpgWorkerAsync(
                         unreadyLaunch,
                         workerName,
                         group,
@@ -2327,7 +2359,7 @@ public sealed class EpgCapture
                         workerTaskState,
                         attemptGeneration,
                         TimeSpan.FromSeconds(2),
-                        deviceGateAlreadyHeld: true).ConfigureAwait(false));
+                        deviceGateAlreadyHeld: true, recheckReady: recheckReady).ConfigureAwait(false));
                 activeLaunch ??= launch;
 
                 if (!launch.Success)
@@ -2343,7 +2375,7 @@ public sealed class EpgCapture
                         RecordCaptureFailure(group, EpgCaptureFailureReason.WorkerStartupNotReady,
                             $"attempt={attempt}/{maxAttempts} message={SafeLogValue(launch.Message)}",
                             attempt, maxAttempts, workerTaskState.RunId);
-                    if (!isPreRecordCheck && attempt < maxAttempts && startupProcessConverged)
+                    if (!isPreRecordCheck && startupProcessConverged && (attempt < maxAttempts || File.Exists(tsFile)))
                     {
                         if (!workerTaskState.ReleaseLeaseForAttempt(attemptGeneration))
                         {
@@ -2353,6 +2385,19 @@ public sealed class EpgCapture
                             return 0;
                         }
                         releaseWorkerAdmission?.Invoke();
+                        // A stopped worker can have written TS before the stop reached it.
+                        // Import through the normal parser, without granting an incomplete
+                        // startup authority to retire rows or cancel the scheduled retry.
+                        if (File.Exists(tsFile))
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            var partial = await ParseAndStoreAsync(group, tsFile, attempt, maxAttempts, ct,
+                                isPreRecordCheck: false, startupInterrupted: true).ConfigureAwait(false);
+                            Log("EPG_CAPTURE_STARTUP_PARTIAL", $"TS{group.TsId}",
+                                $"attempt={attempt}/{maxAttempts} imported={partial.CommittedCount} startupCompleted=False");
+                        }
+                        if (attempt == maxAttempts) return 0;
+                        if (launch.OpenTunerRejected) rejectedTuner = lease.Name;
                         Log("EPG_CAPTURE_STARTUP_RETRY", $"TS{group.TsId}",
                             $"result=REQUEUE worker={workerName} attempt={attempt}/{maxAttempts} group={group.Group} processConverged=True " +
                             "action=reacquire_group_capacity_before_retry rule=physical_epg_device_session_contract");
@@ -3818,7 +3863,7 @@ public sealed class EpgCapture
         CancellationToken ct,
         bool isPreRecordCheck,
         string workerRunId,
-        string? preferredRecordingTunerName = null)
+        string? preferredRecordingTunerName, string? rejectedTuner)
     {
         var maxWaitMs = ResolveEpgLogicalAcquireWaitMs(plannedEnd, isPreRecordCheck);
         var waitStartedAt = DateTime.UtcNow;
@@ -3874,13 +3919,15 @@ public sealed class EpgCapture
                     var services = group.Targets.Select(t => new BroadcastServiceKey(
                         t.OriginalNetworkId, t.TransportStreamId, t.ServiceId)).ToArray();
                     lease = routes is null ? null : tunerPool.AcquireForEpgService(
-                        group.Group, services, plannedEnd, routes, out _);
+                        group.Group, services, plannedEnd, routes, out _, rejectedTuner, waitedMs >= maxWaitMs);
                 }
                 else
-                    lease = tunerPool.AcquireForEpg(group.Group, plannedEnd, legacySourcesOnly: true);
+                    lease = tunerPool.AcquireForEpg(group.Group, plannedEnd, legacySourcesOnly: true, rejectedTuner: rejectedTuner, waitExpired: waitedMs >= maxWaitMs);
             }
             if (lease is not null)
             {
+                if (rejectedTuner is not null)
+                    Log("EPG_RETRY_TUNER", $"TS{group.TsId}", $"failed={rejectedTuner} selected={lease.Name} waitedMs={waitedMs}");
                 if (waitedMs > 0)
                 {
                     Log("EPG_TUNER_ACQUIRE_WAIT_OK", $"TS{group.TsId}",
@@ -4145,7 +4192,7 @@ public sealed class EpgCapture
     }
 
     private async Task<EpgImportOutcome> ParseAndStoreAsync(
-        TsGroup group, string tsFile, int attempt, int maxAttempts, CancellationToken ct, bool isPreRecordCheck)
+        TsGroup group, string tsFile, int attempt, int maxAttempts, CancellationToken ct, bool isPreRecordCheck, bool startupInterrupted = false)
     {
         var fi = new FileInfo(tsFile);
         if (!fi.Exists || fi.Length == 0)
@@ -4441,6 +4488,7 @@ public sealed class EpgCapture
 #endif
 
             var staleRetireBlockReasons = new List<string>();
+            if (startupInterrupted) staleRetireBlockReasons.Add("startup_interrupted");
             if (staleAuthorityEvents.Count == 0) staleRetireBlockReasons.Add("no_captured_basic_schedule_events");
             if (incompleteSectionStatuses.Length > 0) staleRetireBlockReasons.Add("incomplete_section_snapshot");
             if (scheduleCoverageIssues.Length > 0) staleRetireBlockReasons.Add("incomplete_schedule_table_coverage");
@@ -6066,13 +6114,13 @@ public sealed class EpgCapture
         return profile?.BonDriverFileName ?? string.Empty;
     }
 
-    private string BuildTsFilePath(TsGroup group)
+    private string BuildTsFilePath(TsGroup group, int attempt)
     {
         var dir = string.IsNullOrWhiteSpace(settings.TsRecordDirectory)
             ? Path.Combine(database.DataDirectory, "ts-rec")
             : settings.TsRecordDirectory;
         var ts = DateTime.Now.ToString("yyyyMMdd_HHmmss_fff");
-        return Path.Combine(dir, $"epg_{group.Group}_{group.TsId}_{ts}.ts");
+        return Path.Combine(dir, $"epg_{group.Group}_{group.TsId}_{ts}{(attempt == 1 ? "" : $"_a{attempt}")}.ts");
     }
 
     private static string NormalizeGroup(string group)
@@ -6287,7 +6335,10 @@ internal enum EpgProcessExitWaitResult
 
 internal sealed record EpgWorkerTerminalEvidence(bool ResultExists, bool? WorkerSuccess, int? ExitCode, bool? TsReadOk, bool PreserveRuntimeArtifacts);
 
-internal sealed record EpgWorkerLaunchResult(bool Success, int ProcessId, string Message, string? StopSignalPath, string? ResultPath, string? ProgressPath, string? JobPath = null);
+internal sealed record EpgWorkerLaunchResult(bool Success, int ProcessId, string Message, string? StopSignalPath, string? ResultPath, string? ProgressPath, string? JobPath = null)
+{
+    public bool OpenTunerRejected { get; init; }
+}
 
 internal sealed record EpgCaptureFailureState(
     string Group,

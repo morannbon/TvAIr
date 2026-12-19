@@ -2967,6 +2967,10 @@ internal static class BonDriverNativeProbe
             context.relayPolicy = DiskRelayPolicy.Load(summary.TvTestPluginsDirectory ?? "", out var relayStatus);
             context.relayLog = message => progress("disk_relay", message);
             await progress("disk_relay_settings", $"result={relayStatus} folder={summary.TvTestPluginsDirectory} dllExecuted=False").ConfigureAwait(false);
+            if (string.Equals(summary.Mode, "epg", StringComparison.OrdinalIgnoreCase)
+                && IsRecordStopRequested(summary))
+                return null;
+
             try
             {
                 await context.OpenCoreAsync(summary, progress).ConfigureAwait(false);

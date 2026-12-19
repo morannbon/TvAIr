@@ -5,25 +5,25 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width,initial-scale=1" name="viewport"/>
 <title>TvAIr</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713"/>
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713"/>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713"/>
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713"/>
 
-<link href="/tvair-ui-foundation.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-theme-contract.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-ui-modules.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-epg-panel.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-notification.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-settings-host.css?v=1.3.3" rel="stylesheet"/>
+<link href="/tvair-ui-foundation.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-theme-contract.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-ui-modules.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-epg-panel.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-notification.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-settings-host.css?v=1.3.4" rel="stylesheet"/>
 
-<script src="/tvair-theme.js?v=1.3.3"></script>
-<script src="/tvair-guide-read-request.js?v=1.3.3"></script>
-<script src="/tvair-page-view-state.js?v=1.3.3"></script>
-<script src="/tvair-action-button-state.js?v=1.3.3"></script>
-<script src="/tvair-reservation-cancel-request.js?v=1.3.3"></script>
-<script src="/tvair-reservation-action-state.js?v=1.3.3"></script>
-<script>var TVA_IR_UI_VERSION="1.3.3";</script>
-<script src="/genre-shared.js?v=1.3.3"></script>
-<script src="/tvair-japanese-holidays.js?v=1.3.3"></script>
+<script src="/tvair-theme.js?v=1.3.4"></script>
+<script src="/tvair-guide-read-request.js?v=1.3.4"></script>
+<script src="/tvair-page-view-state.js?v=1.3.4"></script>
+<script src="/tvair-action-button-state.js?v=1.3.4"></script>
+<script src="/tvair-reservation-cancel-request.js?v=1.3.4"></script>
+<script src="/tvair-reservation-action-state.js?v=1.3.4"></script>
+<script>var TVA_IR_UI_VERSION="1.3.4";</script>
+<script src="/genre-shared.js?v=1.3.4"></script>
+<script src="/tvair-japanese-holidays.js?v=1.3.4"></script>
 
 
 
@@ -527,9 +527,9 @@ body.tvair-guide-page button.tvair-guide-pan.tvair-guide-floating-action.is-pres
 </div>
 </div>
 </div>
-<script src="/tvair-notification.js?v=1.3.3"></script>
-<script src="/tvair-epg-run-contract.js?v=1.3.3"></script>
-<script src="/tvair-epg-widget.js?v=1.3.3"></script>
+<script src="/tvair-notification.js?v=1.3.4"></script>
+<script src="/tvair-epg-run-contract.js?v=1.3.4"></script>
+<script src="/tvair-epg-widget.js?v=1.3.4"></script>
 <script>
 const PROGRAM_GUIDE_GEOMETRY=Object.freeze({
   dayStartHour:4,
@@ -1760,7 +1760,7 @@ function canToggleReservationFromProgram(reservedInfo){
 // 同一SID・隣接・親状態・競合状態をJavaScriptで再判定しない。
 function chainUiSettingsSignature(){
   var uiVer = (typeof TVA_IR_UI_VERSION !== 'undefined') ? TVA_IR_UI_VERSION : 'unknown';
-  return 'later='+(window.laterProgramPriorityEnabled===true)+';chain='+((window.chainReservationMode==='manual'))+';v='+uiVer;
+  return 'later='+(window.laterProgramPriorityEnabled===true)+';chain='+(window.chainReservationMode||'disabled')+';v='+uiVer;
 }
 
 
@@ -2701,7 +2701,7 @@ async function loadGuide(date, verticalMinuteTo=null, scrollLeftTo=null, traceRe
       fetchJson("/api/reservations"),
       fetchJson("/api/channels"),
       fetchJson("/api/settings?ts="+Date.now(),{}),
-      fetchJson("/api/epg/scheduled-daily-windows",[])
+      readGuideDailyWindows(fetchJson, request.signal, traceReason)
     ]);
     const liveViewEligible=await refreshProgramGuideLiveViewCapability(data.events||[],request);
     if(!ProgramGuideDateState.isCurrentLoad(request.generation)){
@@ -3334,6 +3334,19 @@ async function fetchGuideReservationsForDiffSync(){
 
 // release_contract: 番組表本体の低頻度pollも、起動直後・ページ遷移直後・host境界の
 // 一過性 fetch 失敗を即エラー化しない。構造的な連続失敗だけ refreshGuide-error へ昇格する。
+// Keep the last confirmed overlay until the next successful read.
+async function readGuideDailyWindows(read, signal, reason){
+  try{
+    const rows=await read('/api/epg/scheduled-daily-windows');
+    if(!Array.isArray(rows)) throw new TypeError('Expected daily windows array');
+    return rows;
+  }catch(error){
+    if(signal?.aborted || error?.name==='AbortError') throw error;
+    uiTrace('guide-daily-windows-fallback', String(error), reason);
+    return window.programGuideScheduledDailyWindows;
+  }
+}
+
 async function fetchGuideJsonForFullRefresh(url, label, signal){
   const res = await fetch(url, { cache:'no-store', signal });
   if(!res.ok){
@@ -3424,7 +3437,7 @@ async function refreshGuide(){
     const [data, rsvData, scheduledDailyWindows] = await Promise.all([
       fetchGuideJsonForFullRefresh("/api/epg/events?date="+encodeURIComponent(refreshDate), 'epg-events', refreshAbortController.signal),
       fetchGuideJsonForFullRefresh("/api/reservations", 'reservations', refreshAbortController.signal),
-      fetchGuideJsonForFullRefresh("/api/epg/scheduled-daily-windows", 'scheduled-daily-windows', refreshAbortController.signal)
+      readGuideDailyWindows(url=>fetchGuideJsonForFullRefresh(url, 'scheduled-daily-windows', refreshAbortController.signal), refreshAbortController.signal, 'poll')
     ]);
     if(refreshDate!==currentDate || ProgramGuideDateState.currentPendingDate()){
       uiTrace('refreshGuide-stale-date', 'requestedDate='+refreshDate+' currentDate='+currentDate+' pendingDate='+ProgramGuideDateState.currentPendingDate()+' '+guideDomSummary(), 'poll');
@@ -4811,7 +4824,7 @@ async function executeGuideReservationRefresh(options){
   const sourceGuideData=lastGuideData, sourceDate=currentDate;
   const [rsvData, scheduledDailyWindows] = await Promise.all([
     fetchGuideReservationsForDiffSync(),
-    window.TvAirGuideReadRequest.json('/api/epg/scheduled-daily-windows')
+    readGuideDailyWindows(url=>window.TvAirGuideReadRequest.json(url), null, 'reservation-sync')
   ]);
   if(lastGuideData!==sourceGuideData||currentDate!==sourceDate||ProgramGuideDateState.currentPendingDate())return;
   clearGuideReservationFetchFailure();
@@ -5077,7 +5090,7 @@ function completeCfgSave(){
   hideCfgModal();
 }
 window.TvAIrSettingsModule = window.TvAIrSettingsModule || {
-  version:'1.3.3',
+  version:'1.3.4',
   open:()=>showCfgModal(),
   close:()=>hideCfgModal(),
   contract:'single-settings-module-web-modal-basis'
@@ -6107,8 +6120,8 @@ if(!tvairSettingsFrameMode){
   bindGuideTopOperationUi();
 }
 </script>
-<script src="/tvair-settings-host.js?v=1.3.3"></script>
-<script src="/tvair-menu-spine.js?v=1.3.3"></script>
+<script src="/tvair-settings-host.js?v=1.3.4"></script>
+<script src="/tvair-menu-spine.js?v=1.3.4"></script>
 <script>
 (function(){
   try{
@@ -6122,6 +6135,7 @@ if(!tvairSettingsFrameMode){
 </script>
 </body>
 </html>
+
 
 
 

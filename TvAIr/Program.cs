@@ -821,7 +821,7 @@ app.MapGet("/network-login", (HttpContext context) =>
     context.Response.Headers["Content-Security-Policy"] = "default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'self'; base-uri 'none'";
     var html = $$$"""
 <!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TvAIr 接続</title><link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3"></head><body class="tvair-generated-login"><main><h1>TvAIrへ接続</h1><form id="login"><label for="password">接続用パスワード</label><input id="password" type="password" autocomplete="current-password" required minlength="12"><button type="submit">接続</button><div id="message" class="message" role="status"></div></form></main>
+<title>TvAIr 接続</title><link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.4"></head><body class="tvair-generated-login"><main><h1>TvAIrへ接続</h1><form id="login"><label for="password">接続用パスワード</label><input id="password" type="password" autocomplete="current-password" required minlength="12"><button type="submit">接続</button><div id="message" class="message" role="status"></div></form></main>
 <script>
 const form=document.getElementById('login'),password=document.getElementById('password'),message=document.getElementById('message');
 form.addEventListener('submit',async e=>{e.preventDefault();message.textContent='確認しています…';try{const r=await fetch('/api/network-auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({password:password.value}),credentials:'same-origin'});const j=await r.json().catch(()=>({}));if(!r.ok){message.textContent=j.message||'接続できませんでした。';return;}location.replace({{{returnUrlJson}}});}catch{message.textContent='接続できませんでした。';}});
@@ -2050,7 +2050,7 @@ static IResult RenderPluginWindowHost(string windowId, HttpRequest http, PluginW
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{title}}</title>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.4">
 </head>
 <body class="tvair-plugin-window-page">
 <div class="{{hostClass}}" data-window-id="{{encodedWindowId}}" data-window-revision="{{initialRevision}}" data-tool-host="{{toolHost.ToString().ToLowerInvariant()}}">
@@ -2442,10 +2442,10 @@ static IResult RenderPluginVersionInfoPage(PluginDefaultMenuActionInfo actionInf
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{safeTitle}}</title>
-<link rel="stylesheet" href="/tvair-notification.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-notification.css?v=1.3.4">
 </head>
 <body>
-<script src="/tvair-notification.js?v=1.3.3"></script>
+<script src="/tvair-notification.js?v=1.3.4"></script>
 <script>
 document.addEventListener('DOMContentLoaded',function(){
   if(window.TvAIrNotify){ TvAIrNotify({ title:'{{safeTitle}}', message:'{{safeVersion}}', onOk:function(){ location.replace('{{safeReturn}}'); } }); }
@@ -2499,7 +2499,7 @@ static IResult RenderPluginDefaultMenuInfo(PluginDefaultMenuActionInfo actionInf
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{safeName}} 情報</title>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.4">
 </head>
 <body class="tvair-plugin-info-page"><div class="card"><h1>{{safeName}} 情報</h1><div class="row"><div class="k">Version</div><div class="v">{{safeVersion}}</div></div><div class="row"><div class="k">Route</div><div class="v">{{safeRoute}}</div></div><div class="row"><div class="k">Action</div><div class="v">{{safeKind}}</div></div><p>{{safeDescription}}</p><a class="button" href="/">番組表へ戻る</a></div></body>
 </html>
@@ -2520,7 +2520,7 @@ static IResult PluginHtmlMessage(string title, string message, int statusCode, s
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{{safeTitle}}</title>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.4">
 </head>
 <body class="tvair-message-page"><div class="card"><h1>{{safeTitle}}</h1><p>{{safeMessage}}</p><a class="button" href="{{safeHref}}">{{safeLinkText}}</a></div></body>
 </html>
@@ -2580,7 +2580,7 @@ static string BuildPluginFloatingButtonsHtml(RuntimeUiRenderContext context, str
     if (normalized.Length == 0) return string.Empty;
 
     var sb = new System.Text.StringBuilder();
-    sb.Append("<link rel=\"stylesheet\" href=\"/tvair-generated-surfaces.css?v=1.3.3\">");
+    sb.Append("<link rel=\"stylesheet\" href=\"/tvair-generated-surfaces.css?v=1.3.4\">");
 
     foreach (var group in normalized.GroupBy(x => x.Item.Position))
     {
@@ -3637,16 +3637,16 @@ static string BuildPluginShellHtml(string title, string route, string pluginBody
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; media-src 'self' data:">
 <title>{{{{safeTitle}}}} - TvAIr</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713">
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713">
-<link rel="stylesheet" href="/tvair-ui-foundation.css?v=1.3.3">
-<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.3">
-<link rel="stylesheet" href="/tvair-ui-modules.css?v=1.3.3">
-<link rel="stylesheet" href="/tvair-notification.css?v=1.3.3">
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
-<link rel="stylesheet" href="/tvair-settings-host.css?v=1.3.3">
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713">
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713">
+<link rel="stylesheet" href="/tvair-ui-foundation.css?v=1.3.4">
+<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.4">
+<link rel="stylesheet" href="/tvair-ui-modules.css?v=1.3.4">
+<link rel="stylesheet" href="/tvair-notification.css?v=1.3.4">
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.4">
+<link rel="stylesheet" href="/tvair-settings-host.css?v=1.3.4">
 {{{{developerThemeDiagnosticScript}}}}
-<script src="/tvair-theme.js?v=1.3.3"></script>
+<script src="/tvair-theme.js?v=1.3.4"></script>
 </head>
 <body class="tvair-non-program-page tvair-plugin-shell-page {{{{themeClass}}}}{{{{contentOnlyClass}}}}" data-plugin-route="{{{{safeRoute}}}}" data-theme="{{{{safeEffectiveTheme}}}}" data-tvair-theme="{{{{safeSelectedTheme}}}}" data-tvair-selected-theme="{{{{safeSelectedTheme}}}}" data-tvair-effective-theme="{{{{safeEffectiveTheme}}}}" data-tvair-theme-generation="{{{{safeThemeGeneration}}}}" data-tvair-theme-revision="{{{{themeRevision}}}}" data-tvair-theme-scope="all" data-tvair-theme-update-mode="{{{{themeUpdateModeToken}}}}">
 <div id="nav">
@@ -3668,11 +3668,11 @@ static string BuildPluginShellHtml(string title, string route, string pluginBody
   </main>
 </div>
 {{{{themeHotApplyScriptTag}}}}
-<script src="/tvair-notification.js?v=1.3.3"></script>
-<script src="/tvair-epg-run-contract.js?v=1.3.3"></script>
-<script src="/tvair-safe-event-host.js?v=1.3.3"></script>
-<script src="/tvair-menu-spine.js?v=1.3.3"></script>
-<script src="/tvair-settings-host.js?v=1.3.3"></script>
+<script src="/tvair-notification.js?v=1.3.4"></script>
+<script src="/tvair-epg-run-contract.js?v=1.3.4"></script>
+<script src="/tvair-safe-event-host.js?v=1.3.4"></script>
+<script src="/tvair-menu-spine.js?v=1.3.4"></script>
+<script src="/tvair-settings-host.js?v=1.3.4"></script>
 <script>
 function tvairAppendHidden(form,name,value){if(!name||value==null||value==='')return;var i=document.createElement('input');i.type='hidden';i.name=name;i.value=String(value);form.appendChild(i);}
 function tvairGetAttr(el,name){try{return el&&el.getAttribute?el.getAttribute(name)||'':'';}catch(_){return '';} }
@@ -3964,17 +3964,17 @@ static string BuildPluginToolWindowContentHtml(string title, string route, strin
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; font-src 'self' data:; connect-src 'self'; media-src 'self' data:">
 <title>{{safeTitle}} - TvAIr Tool Window</title>
-<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.3">
+<link rel="stylesheet" href="/tvair-theme-contract.css?v=1.3.4">
 {{developerThemeDiagnosticScript}}
-<script src="/tvair-theme.js?v=1.3.3"></script>
-<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.3">
+<script src="/tvair-theme.js?v=1.3.4"></script>
+<link rel="stylesheet" href="/tvair-generated-surfaces.css?v=1.3.4">
 {{pluginHead}}
 </head>
 <body class="tvair-plugin-toolwindow-content-only {{themeClass}}" data-plugin-route="{{safeRoute}}" data-theme="{{safeEffectiveTheme}}" data-tvair-theme="{{safeSelectedTheme}}" data-tvair-selected-theme="{{safeSelectedTheme}}" data-tvair-effective-theme="{{safeEffectiveTheme}}" data-tvair-theme-generation="{{safeThemeGeneration}}" data-tvair-theme-revision="{{themeRevision}}" data-tvair-theme-scope="all" data-tvair-theme-update-mode="{{themeUpdateModeToken}}" data-tvair-host-kind="winforms_webbrowser_fallback_direct_content" data-tvair-toolwindow-contract="release_contract">
 <div class="tvair-toolwindow-content-root">
 {{pluginContent}}
 </div>
-<script src="/tvair-safe-event-host.js?v=1.3.3"></script>
+<script src="/tvair-safe-event-host.js?v=1.3.4"></script>
 <script>
 function tvairAppendHidden(form,name,value){if(!name||value==null||value==='')return;var i=document.createElement('input');i.type='hidden';i.name=name;i.value=String(value);form.appendChild(i);}
 function tvairGetAttr(el,name){try{return el&&el.getAttribute?el.getAttribute(name)||'':'';}catch(_){return '';} }
@@ -5594,6 +5594,21 @@ app.MapGet("/api/epg/tagged", (
 // Developer Diagnostics public-release boundary:
 // 一般公開版では診断APIをルーティングせず、開発者ログ/診断スナップショットを外部公開しない。
 #if TVAIR_DEVELOPER_DIAGNOSTICS
+// Keep the last observed list separately from the projection at log-copy time.
+var chainTraceSession = Guid.NewGuid().ToString("N");
+LogEntry? lastChainDom = null;
+app.MapPost("/api/debug/reservation-chain-dom", (HttpRequest request, ChainDomTrace trace, LogRepository log) =>
+{
+    if (request.Headers["X-TvAIr-Chain-Session"].ToString() != chainTraceSession
+        || trace.Detail is not { Length: > 0 and <= 65536 } detail
+        || detail.Any(c => !(char.IsAsciiLetterOrDigit(c) || " =:,;_-".Contains(c))))
+        return Results.BadRequest();
+    var entry = new LogEntry { Event = "RESERVATION_CHAIN_DOM", Title = "Rendered", Message = detail };
+    Interlocked.Exchange(ref lastChainDom, entry);
+    log.Add(entry);
+    return Results.NoContent();
+});
+
 // ProgramGuide browser performance trace. This route exists only in Developer Diagnostics builds.
 // The payload is observational only; it never mutates ProgramGuide/EPG/reservation state.
 app.MapPost("/api/debug/program-guide-ui-trace", async (HttpRequest http, LogRepository log) =>
@@ -5713,12 +5728,36 @@ if (enableRouteReplayDebugApi)
 // /api/log は開発者専用の差分取得口。通常アクセスでは、その時点までのログ本体を
 // 同一lock内でスナップショット化して消費し、固定ビルドヘッダだけは毎回先頭に付与する。
 // ?count= 指定時だけ既存の非破壊Recent取得を残し、診断補助用途との互換性を維持する。
-app.MapGet("/api/log", (int? count, LogRepository log) =>
+app.MapGet("/api/log", (int? count, LogRepository log, IniSettingsService settings, ReservationPresentationService presenter) =>
 {
     var entries = count.HasValue
         ? log.GetRecent(count.Value)
         : log.ConsumeAll();
-    return Results.Ok(entries);
+    if (count.HasValue) return Results.Ok(entries);
+    var copy = entries.ToList();
+    var dom = Volatile.Read(ref lastChainDom);
+    if (dom is not null)
+        copy.Add(new LogEntry { Event = "RESERVATION_CHAIN_DOM", Title = "LastObserved",
+            Message = $"observedAt={dom.CreatedAt:O} {dom.Message}" });
+    try
+    {
+        var rows = presenter.GetReservations();
+        var mode = rows.FirstOrDefault()?.ChainSettingsTrace ??
+            $"configured={settings.ChainReservationMode} later={settings.LaterProgramPriority} effective={(settings.UserChainRecordingEnabled ? settings.ChainReservationMode : ChainModeContract.Disabled)}";
+        var parents = rows.Select(x => x.SavedChainPrevious).Where(id => id > 0).ToHashSet();
+        var members = rows.Where(x => x.SavedChainPrevious > 0 || parents.Contains(x.Id) || x.ShowChainMark || x.ChainRole.Length > 0).ToList();
+        copy.Add(new LogEntry { Event = "RESERVATION_CHAIN_SNAPSHOT", Title = "AtCopy",
+            Message = $"{mode} members={members.Count} marks={members.Count(x => x.ShowChainMark)}" });
+        foreach (var x in members)
+            copy.Add(new LogEntry { Event = "RESERVATION_CHAIN_ROW", Title = x.Title,
+                Message = $"id={x.Id} previous={x.SavedChainPrevious} role={x.ChainRole} mark={x.ShowChainMark} enabled={x.IsEnabled} conflict={x.IsConflicted} status={x.Status} tuner={x.PriorityName} start={x.StartTime:O} end={x.EndTime:O} service={x.ServiceName}" });
+    }
+    catch (Exception ex)
+    {
+        copy.Add(new LogEntry { Event = "RESERVATION_CHAIN_SNAPSHOT", Title = "ReadFailed",
+            Message = $"configured={settings.ChainReservationMode} later={settings.LaterProgramPriority} error={ex.GetType().Name}" });
+    }
+    return Results.Ok(copy);
 });
 #endif
 
@@ -6220,11 +6259,16 @@ app.MapPost("/api/reservation-choices/{pluginId}", (string pluginId,TvAirReserva
 // ─── 予約 API ───────────────────────────────────────────────────
 
 // 予約一覧
-app.MapGet("/api/reservations", (ReservationPresentationService presenter, LogRepository log) =>
+app.MapGet("/api/reservations", (ReservationPresentationService presenter, LogRepository log, HttpResponse response) =>
 {
     try
     {
-        return Results.Ok(presenter.GetReservations());
+        var rows = presenter.GetReservations();
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+        response.Headers["X-TvAIr-Chain-Session"] = chainTraceSession;
+        response.Headers["X-TvAIr-Chain-Settings"] = rows.FirstOrDefault()?.ChainSettingsTrace ?? "empty";
+#endif
+        return Results.Ok(rows);
     }
     catch (Exception ex)
     {
@@ -8790,6 +8834,9 @@ file sealed record ChainCandidatePreviewRequest(
     string? ChainReservationMode,
     IReadOnlyList<ChainCandidateEventFrame>? Events);
 
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+file sealed record ChainDomTrace(string Detail);
+#endif
 file sealed record NetworkLoginRequest(string? Password);
 
 sealed class RuntimeUiActionHttpRequest
@@ -8804,6 +8851,7 @@ sealed class RuntimeUiActionHttpRequest
     public string RefreshTarget { get; set; } = "content";
     public bool PreserveScroll { get; set; } = true;
 }
+
 
 
 

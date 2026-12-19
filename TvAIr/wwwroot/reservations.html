@@ -1,32 +1,32 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 
 <html lang="ja">
 <head>
 <meta charset="utf-8"/>
 <meta content="width=device-width,initial-scale=1" name="viewport"/>
 <title>予約リスト — TvAIr</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713"/>
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.3&amp;icon=official713"/>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713"/>
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713"/>
 
-<link href="/tvair-ui-foundation.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-theme-contract.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-ui-modules.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-list-module.css?v=1.3.3&amp;choice=753" rel="stylesheet"/>
-<link href="/tvair-reservations.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-user-log.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-notification.css?v=1.3.3" rel="stylesheet"/>
-<link href="/tvair-settings-host.css?v=1.3.3" rel="stylesheet"/>
+<link href="/tvair-ui-foundation.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-theme-contract.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-ui-modules.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-list-module.css?v=1.3.4&amp;choice=753" rel="stylesheet"/>
+<link href="/tvair-reservations.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-user-log.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-notification.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-settings-host.css?v=1.3.4" rel="stylesheet"/>
 
-<link href="/tvair-reservation-choices.css?v=1.3.3" rel="stylesheet"/>
-<script src="/tvair-reservation-choices.js?v=1.3.3&amp;layout=753"></script>
-<script src="/tvair-theme.js?v=1.3.3"></script>
-<script src="/tvair-page-view-state.js?v=1.3.3"></script>
-<script src="/tvair-action-button-state.js?v=1.3.3"></script>
-<script src="/tvair-reservation-cancel-request.js?v=1.3.3"></script>
-<script src="/tvair-reservation-action-state.js?v=1.3.3"></script>
-<script src="/tvair-program-time-action.js?v=1.3.3"></script>
-<script src="/genre-shared.js?v=1.3.3"></script>
-<script src="/tvair-user-log.js?v=1.3.3"></script>
+<link href="/tvair-reservation-choices.css?v=1.3.4" rel="stylesheet"/>
+<script src="/tvair-reservation-choices.js?v=1.3.4&amp;layout=753"></script>
+<script src="/tvair-theme.js?v=1.3.4"></script>
+<script src="/tvair-page-view-state.js?v=1.3.4"></script>
+<script src="/tvair-action-button-state.js?v=1.3.4"></script>
+<script src="/tvair-reservation-cancel-request.js?v=1.3.4"></script>
+<script src="/tvair-reservation-action-state.js?v=1.3.4"></script>
+<script src="/tvair-program-time-action.js?v=1.3.4"></script>
+<script src="/genre-shared.js?v=1.3.4"></script>
+<script src="/tvair-user-log.js?v=1.3.4"></script>
 
 
 
@@ -99,6 +99,32 @@ const STATUS_CLASS = {
 };
 
 let allData = [];
+let chainSession='', chainSettings='', lastChainDom='';
+function traceChainDom(tbody, rows){
+  if(!chainSession || currentFilter!=='active') return;
+  try{
+    const observed=[];
+    for(const tr of tbody.rows){
+      const id=Number(tr.dataset.reservationId);
+      const item=reservationById.get(id);
+      const cell=tr.querySelector('[data-cell-role="priority-metadata"]');
+      const mark=cell ? /[（(]C[）)]/.test(cell.textContent) : null;
+      if(!item || !cell || item.chainRole || item.showChainMark || mark){
+        observed.push([id,item?.chainRole||'-',Number(item?.isEnabled===true),
+          Number(item?.showChainMark===true),mark===null?'-':Number(mark),
+          cell?.querySelector('.tuner-conflict')?'conflict':'normal'].join(':'));
+      }
+    }
+    const detail=chainSettings+' rows='+rows.length+' domRows='+tbody.rows.length+
+      ' id:role:enabled:expected:dom:cell='+observed.join(';');
+    if(detail===lastChainDom) return;
+    lastChainDom=detail;
+    const retry=()=>{ if(lastChainDom===detail) lastChainDom=''; };
+    fetch('/api/debug/reservation-chain-dom',{method:'POST',
+      headers:{'Content-Type':'application/json','X-TvAIr-Chain-Session':chainSession},
+      body:JSON.stringify({detail})}).then(res=>{if(!res.ok) retry();}).catch(retry);
+  }catch(_){ /* Diagnostics cannot block the list. */ }
+}
 let reservationById = new Map();
 // ReservationUiSingleSourceContract:
 // allData is the only UI authority for mutable reservation state. Secondary
@@ -909,7 +935,14 @@ function reloadReservationRowsOnly(forceRender=true){
       if(!Array.isArray(nextData)) throw new Error('reservation_invalid_snapshot');
       if(!isCurrentReservationSnapshotRequest(flight.generation)) return {status:'superseded'};
       const changed = stableSignature(nextData) !== lastReservationSignature;
+      const session=response.headers?.get?.('X-TvAIr-Chain-Session')||'';
+      const settings=response.headers?.get?.('X-TvAIr-Chain-Settings')||'';
+      if(session!==chainSession || settings!==chainSettings) lastChainDom='';
+      chainSession=session;
+      chainSettings=settings;
       applyReservationSnapshot(flight.generation, nextData, flight.forceRender);
+      if(!changed && !flight.forceRender && chainSession && !lastChainDom)
+        traceChainDom(document.getElementById('rsv-body'), getFiltered());
       return {status:'applied', generation:flight.generation, changed};
     }catch(_){
       if(!isCurrentReservationSnapshotRequest(flight.generation)) return {status:'superseded'};
@@ -1517,7 +1550,7 @@ function render(){
 
   const rows = [...getFiltered()].sort((a, b) => new Date(a.startTime) - new Date(b.startTime));
 
-  if(rows.length === 0){ tbody.innerHTML = ''; empty.style.display = 'block'; return; }
+  if(rows.length === 0){ tbody.innerHTML = ''; empty.style.display = 'block'; traceChainDom(tbody, rows); return; }
   empty.style.display = 'none';
 
   tbody.innerHTML = rows.map((r, i) => {
@@ -1593,6 +1626,7 @@ function render(){
   }).join('');
   normalizeReservationFamilySemanticRows(tbody);
   updateReservationScrollLayout();
+  traceChainDom(tbody, rows);
 }
 
 async function reserveTaggedProgram(ev, btn){
@@ -1917,12 +1951,13 @@ document.addEventListener('DOMContentLoaded', ()=>{
 });
 
 </script>
-<script src="/tvair-notification.js?v=1.3.3"></script>
-<script src="/tvair-epg-run-contract.js?v=1.3.3"></script>
-<script src="/tvair-settings-host.js?v=1.3.3"></script>
-<script src="/tvair-menu-spine.js?v=1.3.3"></script>
+<script src="/tvair-notification.js?v=1.3.4"></script>
+<script src="/tvair-epg-run-contract.js?v=1.3.4"></script>
+<script src="/tvair-settings-host.js?v=1.3.4"></script>
+<script src="/tvair-menu-spine.js?v=1.3.4"></script>
 </body>
 </html>
+
 
 
 

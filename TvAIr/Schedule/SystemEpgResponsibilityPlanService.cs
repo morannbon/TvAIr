@@ -506,4 +506,11 @@ public sealed record SystemEpgPreRecordResponsibility(
 
 /// <summary>Read-only projection of EpgScheduler's committed Daily plan; pending is never an execution interval.</summary>
 public sealed record SystemEpgDailyResponsibility(
-    DateTime CanonicalStart, DateTime? Start, DateTime? End, DateTime Deadline, bool IsPending, bool IsRunning = false);
+    DateTime CanonicalStart, DateTime? Start, DateTime? End, DateTime Deadline, bool IsPending, bool IsRunning = false)
+{
+    // PlannedEnd is an estimate. Only the scheduler retires the committed Daily slot.
+    internal bool MatchesRegisteredRow(Reservation row)
+        => !IsPending && ReservationIntentContract.IsDailyEpg(row)
+            && row.Status is ReservationStatus.Scheduled or ReservationStatus.Recording
+            && row.StartTime == Start && row.EndTime == End;
+}

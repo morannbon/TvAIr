@@ -436,7 +436,7 @@ public sealed class TunerPool : IDisposable
     public TunerLease? AcquireForEpg(
         string group,
         DateTime plannedEndTime,
-        bool legacySourcesOnly = false)
+        bool legacySourcesOnly = false, string? rejectedTuner = null, bool waitExpired = false)
     {
         TunerLease? lease = null;
         string? resultLog = null;
@@ -451,7 +451,7 @@ public sealed class TunerPool : IDisposable
             else
             {
 
-            var slot = FindFreeForEpg(group, legacySourcesOnly);
+            var slot = FindFreeForEpg(group, legacySourcesOnly, rejectedTuner, waitExpired);
             if (slot is not null)
             {
                 var elapsedMs = GetElapsedSinceReleaseMs(slot);
@@ -480,7 +480,7 @@ public sealed class TunerPool : IDisposable
         IReadOnlyCollection<BroadcastServiceKey> services,
         DateTime plannedEndTime,
         BonDriverChannelRouteCatalog catalog,
-        out BonDriverChannelRoute? route)
+        out BonDriverChannelRoute? route, string? rejectedTuner = null, bool waitExpired = false)
     {
         ArgumentNullException.ThrowIfNull(services);
         ArgumentNullException.ThrowIfNull(catalog);
@@ -499,11 +499,12 @@ public sealed class TunerPool : IDisposable
         {
             if (CanAcquireUnsafe("acquire_epg_service", out rejectionLog))
             {
-                foreach (var slot in _slots
-                    .Where(s => MatchGroup(s, group) && s.IsFree && !s.IsViewingReserved
+                foreach (var slot in EpgCandidates(_slots
+                    .Where(s => MatchGroup(s, group) && !s.IsViewingReserved
                         && !string.IsNullOrWhiteSpace(s.BonDriverFileName)
-                        && !string.IsNullOrWhiteSpace(s.ChannelCh2Path))
-                    .OrderBy(s => s.LastReleasedAt ?? DateTime.MinValue))
+                        && !string.IsNullOrWhiteSpace(s.ChannelCh2Path)),
+                    rejectedTuner, waitExpired, s => catalog.TryResolveTransportForSource(
+                        s.BonDriverFileName, s.ChannelCh2Path, requested, out _)))
                 {
                     // Check the exact same canonical transport contract used by an
                     // already allocated lease. No representative-SID shortcut.
@@ -530,13 +531,28 @@ public sealed class TunerPool : IDisposable
     /// <summary>
     /// EPG用の空きスロット検索。TvAIr自身のTunerPoolだけを正本にする。
     /// </summary>
-    private Slot? FindFreeForEpg(string group, bool legacySourcesOnly = false)
+    // Under _gate. Only the retry of this transport remembers the rejected slot.
+    private static IEnumerable<Slot> EpgCandidates(IEnumerable<Slot> candidates, string? rejectedTuner,
+        bool waitExpired, Func<Slot, bool>? supportsTransport = null)
     {
-        return _slots
-            .Where(s => MatchGroup(s, group) && s.IsFree && !s.IsViewingReserved && !string.IsNullOrWhiteSpace(s.BonDriverFileName))
-            .Where(s => !legacySourcesOnly || string.IsNullOrWhiteSpace(s.ChannelCh2Path))
-            .OrderBy(s => s.LastReleasedAt ?? DateTime.MinValue)
-            .FirstOrDefault();
+        var free = candidates.Where(s => s.IsFree).OrderBy(s => s.LastReleasedAt ?? DateTime.MinValue);
+        if (rejectedTuner is null) return free;
+
+        bool Rejected(Slot s) => string.Equals(s.Name, rejectedTuner, StringComparison.OrdinalIgnoreCase);
+        // Give an eligible EPG worker time to finish. Never wait specifically for recording/viewing.
+        if (!waitExpired && candidates.Any(s => !Rejected(s) && s.UsageKind == TunerUsageKind.Epg
+            && (supportsTransport is null || supportsTransport(s))))
+            return free.Where(s => !Rejected(s));
+        return free.OrderBy(Rejected);
+    }
+
+    private Slot? FindFreeForEpg(string group, bool legacySourcesOnly = false,
+        string? rejectedTuner = null, bool waitExpired = false)
+    {
+        return EpgCandidates(_slots
+            .Where(s => MatchGroup(s, group) && !s.IsViewingReserved && !string.IsNullOrWhiteSpace(s.BonDriverFileName))
+            .Where(s => !legacySourcesOnly || string.IsNullOrWhiteSpace(s.ChannelCh2Path)),
+            rejectedTuner, waitExpired).FirstOrDefault();
     }
 
     /// <summary>

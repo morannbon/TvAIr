@@ -120,9 +120,6 @@ public sealed class ReservationPresentationService
         if (!preRecordEnabled && !dailyEnabled)
             return new SystemEpgVisibleProjection(recordingTuners, Array.Empty<Reservation>(), new Dictionary<int, string>());
 
-        var activeSystemRows = reservations
-            .Where(r => IsActiveFutureSystemEpgRow(r, now))
-            .ToList();
         var plan = _systemEpgResponsibilityPlan.Build(reservations, now);
         var selectedByParent = plan.PreRecordResponsibilities
             .GroupBy(x => x.ParentReservationId)
@@ -133,8 +130,8 @@ public sealed class ReservationPresentationService
         {
             // ①/②は確定した論理担当を読む。③は定時EPG正本に従う。
             // PriorityNameは共通の候補選択による占有予定。実行中は取得済みリースを使う。
-            foreach (var row in activeSystemRows
-                         .Where(IsPreRecordEpgRow)
+            foreach (var row in reservations
+                         .Where(r => IsActivePreRecordRow(r, now))
                          .Where(r => r.SourceRuleId.HasValue && selectedByParent.ContainsKey(r.SourceRuleId.Value)))
             {
                 var responsibility = selectedByParent[row.SourceRuleId!.Value];
@@ -156,9 +153,8 @@ public sealed class ReservationPresentationService
             // SYSTEM_EPG_DAILY_ENTRY_SINGLE_SOURCE:
             // 定時EPGの表示時刻はEpgSchedulerがPlanner結果から永続化したSystemDailyEpg行だけを正本とする。
             // Presentation層で設定時刻・深度・局数から仮想枠を再計算しない。
-            dailyRowsByTuner = activeSystemRows
-                .Where(IsDailyEpgRow)
-                .Where(r => plan.Daily is { IsPending: false } daily && r.StartTime == daily.Start && r.EndTime == daily.End)
+            dailyRowsByTuner = reservations
+                .Where(r => plan.Daily?.MatchesRegisteredRow(r) == true)
                 .Where(r => !string.IsNullOrWhiteSpace(r.TunerName))
                 .GroupBy(r => r.TunerName!, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
@@ -240,7 +236,6 @@ public sealed class ReservationPresentationService
 
     private static Reservation? SelectVisibleDailyEpg(IEnumerable<Reservation> rows)
         => rows
-            .Where(IsDailyEpgRow)
             .OrderBy(r => r.Status == ReservationStatus.Recording ? 0 : 1)
             .ThenBy(r => r.StartTime)
             .ThenBy(r => r.Id)
@@ -254,8 +249,8 @@ public sealed class ReservationPresentationService
             .Select(g => g.First())
             .ToList();
 
-    private static bool IsActiveFutureSystemEpgRow(Reservation r, DateTime now)
-        => r.Source == ReservationSource.Epg
+    private static bool IsActivePreRecordRow(Reservation r, DateTime now)
+        => IsPreRecordEpgRow(r)
         && (r.Status == ReservationStatus.Recording
             || r.Status == ReservationStatus.Scheduled && r.EndTime > now);
 
@@ -284,8 +279,11 @@ public sealed class ReservationPresentationService
 
     private IReadOnlyList<ReservationPresentationItem> BuildPresentationItems(IReadOnlyList<Reservation> reservations, IReadOnlyDictionary<int, string>? priorityOverrides = null, IReadOnlySet<int>? pendingDailyIds = null)
     {
-        var chainMap = BuildChainMap(_store.GetChainPredecessorsForPresentation(),
-            _ini.UserChainRecordingEnabled ? _ini.ChainReservationMode : ChainModeContract.Disabled);
+        var effectiveMode = _ini.UserChainRecordingEnabled ? _ini.ChainReservationMode : ChainModeContract.Disabled;
+        var chainMap = BuildChainMap(_store.GetChainPredecessorsForPresentation(), effectiveMode);
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+        var chainSettings = $"configured={_ini.ChainReservationMode} later={_ini.LaterProgramPriority} effective={effectiveMode}";
+#endif
         var items = new List<ReservationPresentationItem>(reservations.Count);
         var serviceAccessSnapshot = _serviceAccess.Capture();
         var recordingTuners = GetRecordingTuners();
@@ -403,6 +401,10 @@ public sealed class ReservationPresentationService
                     CanCancel = ReservationOperationPolicy.CanCancel(r),
                     IsUserChain = chainInfo is not null && r.IsUserChain,
                     ShowChainMark = chainInfo?.ShowMark ?? false,
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+                    ChainSettingsTrace = chainSettings,
+                    SavedChainPrevious = r.UserChainPreviousId ?? 0,
+#endif
                     ChainRole = chainInfo?.Role ?? string.Empty,
                     ChainLabel = chainInfo?.Label ?? string.Empty,
                     CreatedAt = r.CreatedAt,
@@ -644,6 +646,10 @@ public sealed class ReservationPresentationItem
     public bool CanCancel { get; set; }
     public bool IsUserChain { get; set; }
     public bool ShowChainMark { get; set; }
+#if TVAIR_DEVELOPER_DIAGNOSTICS
+    internal string ChainSettingsTrace { get; set; } = "";
+    internal int SavedChainPrevious { get; set; }
+#endif
     public string ChainRole { get; set; } = "";
     public string ChainLabel { get; set; } = "";
     public DateTime CreatedAt { get; set; }
