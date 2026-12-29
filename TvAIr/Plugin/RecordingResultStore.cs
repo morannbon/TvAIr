@@ -49,7 +49,7 @@ public sealed class RecordingResultStore
             : null;
     }
 
-    public RecordingResultUpsertOutcome Upsert(TvAirRecordingResultDto result, RecordingTerminationEvidence? terminationEvidence = null)
+    public RecordingResultUpsertOutcome Upsert(TvAirRecordingResultDto result, RecordingTerminationEvidence? terminationEvidence = null, RecordedProgramText? programText = null)
     {
         lock (gate)
         {
@@ -83,6 +83,7 @@ public sealed class RecordingResultStore
                     SaveUnsafe(result.ReservationId, new StoredRecordingResult
                     {
                         PublicResult = result,
+                ProgramText = programText,
                         TerminationEvidence = terminationEvidence
                     });
                     log.Add("RECORDING_RESULT_STORE_FINALIZE_ONCE", "RecordingResultStore",
@@ -100,6 +101,7 @@ public sealed class RecordingResultStore
                     SaveUnsafe(result.ReservationId, new StoredRecordingResult
                     {
                         PublicResult = existing.PublicResult,
+                        ProgramText = existing.ProgramText,
                         TerminationEvidence = terminationEvidence
                     });
                     log.Add("RECORDING_RESULT_STORE_FINALIZE_ONCE", "RecordingResultStore",
@@ -115,6 +117,7 @@ public sealed class RecordingResultStore
             SaveUnsafe(result.ReservationId, new StoredRecordingResult
             {
                 PublicResult = result,
+                ProgramText = programText,
                 TerminationEvidence = terminationEvidence ?? existing?.TerminationEvidence
             });
             return RecordingResultUpsertOutcome.AppliedNewFinalized;
@@ -132,6 +135,17 @@ public sealed class RecordingResultStore
         lock (gate) return rows.TryGetValue(reservationId, out var value) ? value.PublicResult : null;
     }
 
+    internal RecordedProgramText? GetProgramText(TvAirRecordingResultDto? result, Reservation row)
+    {
+        if (result is not { ResultFinalized: true } || result.EventId == 0 ||
+            result.NetworkId != row.NetworkId || result.TransportStreamId != row.TransportStreamId ||
+            result.ServiceId != row.ServiceId || result.EventId != row.EventId ||
+            result.ScheduledStartTime != new DateTimeOffset(row.ScheduledStartTime ?? row.StartTime))
+            return null;
+        return rows.TryGetValue(result.ReservationId, out var stored) &&
+            ReferenceEquals(stored.PublicResult, result) ? stored.ProgramText : null;
+    }
+
     public RecordingTerminationEvidence? GetTerminationEvidence(string reservationId)
     {
         lock (gate) return rows.TryGetValue(reservationId, out var value) ? value.TerminationEvidence : null;
@@ -146,6 +160,74 @@ public sealed class RecordingResultStore
         lock (gate) return rows.Values.Select(x => x.PublicResult).ToList();
     }
 
+    // Built on demand from a published immutable ledger. Never hash text under the writer lock.
+    private readonly object archiveGate = new();
+    private Dictionary<string, StoredRecordingResult>? indexedRows;
+    private StoredRecordingResult[] archive = [];
+    private string[] prefixes = ["empty"];
+
+    private void IndexArchive(Dictionary<string, StoredRecordingResult> snapshot)
+    {
+        if (ReferenceEquals(snapshot, indexedRows)) return;
+        var ordered = snapshot.Values.Where(x => x.PublicResult.ResultFinalized)
+            .OrderBy(x => x.ArchiveSequence)
+            .ThenBy(x => x.PublicResult.ReservationId, StringComparer.Ordinal).ToArray();
+        var hashes = new string[ordered.Length + 1];
+        hashes[0] = "empty";
+        bool unchanged = true;
+        for (int i = 0; i < ordered.Length; ++i)
+        {
+            var row = ordered[i];
+            unchanged &= i < archive.Length && ReferenceEquals(row, archive[i]);
+            hashes[i + 1] = unchanged ? prefixes[i + 1] : Convert.ToHexString(
+                System.Security.Cryptography.SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(
+                    new { Previous = hashes[i], row.PublicResult, row.ProgramText })));
+        }
+        archive = ordered;
+        prefixes = hashes;
+        indexedRows = snapshot;
+    }
+
+    internal TvAirRecordingArchivePage ReadArchive(TvAirRecordingArchiveQuery query)
+    {
+        if (query.Limit is < 1 or > 500) throw new ArgumentOutOfRangeException(nameof(query));
+        lock (archiveGate)
+        {
+            Dictionary<string, StoredRecordingResult> snapshot;
+            lock (gate)
+            {
+                if (loadFailed) throw new IOException("Recording result history is unavailable.");
+                snapshot = rows;
+            }
+            IndexArchive(snapshot);
+            int offset = 0, upper = archive.Length;
+            string scope = query.IncludeProgramDetails ? "d1" : "b1";
+            string Token(int position, int bound) => FormattableString.Invariant(
+                $"{scope}:{position}:{prefixes[position]}:{bound}:{prefixes[bound]}");
+            if (query.Cursor is { } cursor)
+            {
+                // Validate the consumed prefix AND the unread part of the frozen generation.
+                // Resetting to the latest count here would skip entries after a restore.
+                var fields = cursor.Length <= 180 ? cursor.Split(':') : [];
+                if (fields.Length != 5 || !int.TryParse(fields[1], out offset) ||
+                    !int.TryParse(fields[3], out upper) || offset < 0 || offset > upper ||
+                    upper > archive.Length || cursor != Token(offset, upper))
+                    return new(null, null, false, true, Array.Empty<TvAirRecordingArchiveItem>());
+                if (offset == upper) upper = archive.Length;
+            }
+            int count = Math.Min(query.Limit, upper - offset);
+            var page = new TvAirRecordingArchiveItem[count];
+            for (int i = 0; i < count; i++)
+            {
+                var entry = archive[offset + i];
+                var text = query.IncludeProgramDetails ? entry.ProgramText : null;
+                page[i] = new(entry.PublicResult, text?.Summary, text?.Detail, text?.ExtendedItems);
+            }
+            int next = offset + count;
+            return new(prefixes[upper], Token(next, upper), next < upper, false, page);
+        }
+    }
+
     private void SaveUnsafe(string reservationId, StoredRecordingResult incoming)
     {
         // Publish only after the file replacement succeeds. An IO failure must leave
@@ -154,6 +236,14 @@ public sealed class RecordingResultStore
         {
             [reservationId] = incoming
         };
+        if (incoming.PublicResult.ResultFinalized)
+        {
+            // Evidence-only completion must not republish an existing recording.
+            incoming.ArchiveSequence = rows.TryGetValue(reservationId, out var prior)
+                && ReferenceEquals(prior.PublicResult, incoming.PublicResult)
+                ? prior.ArchiveSequence
+                : checked(rows.Values.Select(x => x.ArchiveSequence).DefaultIfEmpty().Max() + 1);
+        }
         var temp = filePath + ".tmp";
         var payload = candidate.Values
             .OrderBy(x => x.PublicResult.ScheduledStartTime)
@@ -262,8 +352,30 @@ public sealed class RecordingResultStore
     };
 }
 
+public sealed record RecordedProgramText(string? Summary, string? Detail, string? ExtendedItems)
+{
+    internal static RecordedProgramText? Capture(Reservation row, TvAirRecordingResultDto result,
+        TvAIr.Epg.Projection.ProjectedProgramEvent? program)
+    {
+        // Compare the committed programme interval, never the physical file or its margins.
+        if (program is null || program.IsTimelineFragment || !result.ResultFinalized ||
+            row.EventId == 0 || row.ServiceId == 0 || row.NetworkId == 0 || row.TransportStreamId == 0 ||
+            program.NetworkId != row.NetworkId || program.TransportStreamId != row.TransportStreamId ||
+            program.ServiceId != row.ServiceId || program.EventId != row.EventId ||
+            program.Start != row.StartTime || program.End != row.EndTime || program.End <= program.Start ||
+            result.NetworkId != row.NetworkId || result.TransportStreamId != row.TransportStreamId ||
+            result.ServiceId != row.ServiceId || result.EventId != row.EventId)
+            return null;
+        static string? Text(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+        return new(Text(program.ShortText), Text(program.ExtendedText), Text(program.ExtendedItems));
+    }
+}
+
 public sealed class StoredRecordingResult
 {
+    // Zero is reserved for pre-1.1.50 entries. The legacy chronological JSON order stays intact.
+    public long ArchiveSequence { get; set; }
+    public RecordedProgramText? ProgramText { get; set; }
     public TvAirRecordingResultDto PublicResult { get; set; } = new();
     public RecordingTerminationEvidence? TerminationEvidence { get; set; }
 }

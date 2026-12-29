@@ -158,3 +158,17 @@
   border:1px solid var(--tvair-reservation-action-empty-border, transparent);
   background:var(--tvair-reservation-action-empty-bg, transparent);
 }
+
+#content-inner .reservation-title-scroll{
+  display:block;
+  width:100%;
+  min-width:0;
+  overflow:hidden;
+  white-space:nowrap;
+}
+
+#content-inner .reservation-title-track{
+  display:block;
+  width:max-content;
+  pointer-events:none;
+}

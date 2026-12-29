@@ -317,6 +317,51 @@ public sealed class EpgScheduler : BackgroundService
         }
     }
 
+    // 実行終了後の保存失敗でRunningを残さない。開始前の保存は従来どおり必須。
+    private DailyEpgRunState? pendingDailyEnd;
+    private long dailyEndRetryAt;
+
+    private void CommitDailyEndLocked(DailyEpgRunState next)
+    {
+        currentDailyRunState = next;
+        systemEpgResponsibilityPlan.UpdateDailyState(next);
+        SaveDailyEndLocked(next);
+    }
+
+    private void SaveDailyEndLocked(DailyEpgRunState next)
+    {
+        bool retry = ReferenceEquals(next, pendingDailyEnd);
+        try
+        {
+            dailyRunStateStore.Save(next);
+            pendingDailyEnd = null;
+        }
+        catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException)
+        {
+            pendingDailyEnd = next;
+            dailyEndRetryAt = Environment.TickCount64 + 30000;
+            if (!retry)
+                log.Add("EPG_DAILY_STATE", "WARN",
+                    $"result=SAVE_PENDING date={next.Date:yyyy-MM-dd} state={next.State} error={ex.GetType().Name}");
+            return;
+        }
+        if (retry)
+            log.Add("EPG_DAILY_STATE", "EPG", $"result=SAVE_RECOVERED date={next.Date:yyyy-MM-dd} state={next.State}");
+    }
+
+    private void RetryDailyEndSave()
+    {
+        lock (dailyRunStateGate)
+        {
+            // 新たな計画・開始が保存済みなら古い終了結果で上書きしない。
+            if (pendingDailyEnd is not { } pending) return;
+            if (!ReferenceEquals(pending, currentDailyRunState))
+                pendingDailyEnd = null;
+            else if (Environment.TickCount64 >= dailyEndRetryAt)
+                SaveDailyEndLocked(pending);
+        }
+    }
+
     /// <summary>physical convergence後にだけDaily Allの成功をFinalizingへ反映する。</summary>
     private void CommitDailyCompleted(DateTime updatedAt)
     {
@@ -325,9 +370,7 @@ public sealed class EpgScheduler : BackgroundService
             var current = currentDailyRunState;
             if (current is null || current.State != DailyEpgRunPhase.Running) return;
             var next = current with { State = DailyEpgRunPhase.Finalizing, UpdatedAt = updatedAt };
-            dailyRunStateStore.Save(next);
-            currentDailyRunState = next;
-            systemEpgResponsibilityPlan.UpdateDailyState(next);
+            CommitDailyEndLocked(next);
         }
     }
 
@@ -342,9 +385,7 @@ public sealed class EpgScheduler : BackgroundService
                 or DailyEpgRunPhase.Expired or DailyEpgRunPhase.Cancelled)
                 return;
             var next = current with { State = DailyEpgRunPhase.Failed, UpdatedAt = updatedAt };
-            dailyRunStateStore.Save(next);
-            currentDailyRunState = next;
-            systemEpgResponsibilityPlan.UpdateDailyState(next);
+            CommitDailyEndLocked(next);
         }
     }
 
@@ -502,9 +543,7 @@ public sealed class EpgScheduler : BackgroundService
                 Placement = DailyEpgPlacementState.Unplaced,
                 UpdatedAt = updatedAt
             };
-            dailyRunStateStore.Save(next);
-            currentDailyRunState = next;
-            systemEpgResponsibilityPlan.UpdateDailyState(next);
+            CommitDailyEndLocked(next);
         }
     }
 
@@ -575,9 +614,7 @@ public sealed class EpgScheduler : BackgroundService
                     State = DailyEpgRunPhase.Succeeded,
                     UpdatedAt = DateTime.Now
                 };
-                dailyRunStateStore.Save(next);
-                currentDailyRunState = next;
-                systemEpgResponsibilityPlan.UpdateDailyState(next);
+                CommitDailyEndLocked(next);
             }
 
             try
@@ -1709,6 +1746,7 @@ public sealed class EpgScheduler : BackgroundService
         DateTime lastNextLogUtc = DateTime.MinValue;
         while (!stoppingToken.IsCancellationRequested)
         {
+            RetryDailyEndSave();
             EpgScheduleConfig cfg;
             lock (configGate)
                 cfg = config;
@@ -1872,6 +1910,14 @@ public sealed class EpgScheduler : BackgroundService
                 // Convert only the PreRec deadline; Daily and Wake retain system time.
                 var systemDeadline = waitNow + (preRecordBoundary - preRecordWaitNow);
                 if (systemDeadline < nextEvaluation) nextEvaluation = systemDeadline;
+            }
+            lock (dailyRunStateGate)
+            {
+                if (pendingDailyEnd != null)
+                {
+                    var retryAt = waitNow.AddMilliseconds(Math.Max(0L, dailyEndRetryAt - Environment.TickCount64));
+                    if (retryAt < nextEvaluation) nextEvaluation = retryAt;
+                }
             }
             var delay = nextEvaluation <= waitNow
                 ? TimeSpan.Zero

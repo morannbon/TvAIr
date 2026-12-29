@@ -6,9 +6,9 @@ namespace TvAIr.Core;
 internal static class TvAIrVersionContract
 {
     public const string ProductName = "TvAIr";
-    public const string ProductVersion = "1.3.4";
-    public const string PluginSdkVersion = "1.1.48";
-    public const string PluginHostContractVersion = "1.1.48";
+    public const string ProductVersion = "1.3.5";
+    public const string PluginSdkVersion = "1.1.51";
+    public const string PluginHostContractVersion = "1.1.51";
     public const string MinimumSupportedPluginHostContractVersion = "1.0.0";
     public const int PluginCompatibilityMajor = 1;
     public const string PublicContractName = "release_contract";

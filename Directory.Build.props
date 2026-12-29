@@ -1,13 +1,13 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project>
   <PropertyGroup>
-    <TvAIrProductVersion>1.3.4</TvAIrProductVersion>
-    <TvAIrFileVersion>1.3.4.0</TvAIrFileVersion>
-    <TvAIrAssemblyVersion>1.3.4.0</TvAIrAssemblyVersion>
+    <TvAIrProductVersion>1.3.5</TvAIrProductVersion>
+    <TvAIrFileVersion>1.3.5.0</TvAIrFileVersion>
+    <TvAIrAssemblyVersion>1.3.5.0</TvAIrAssemblyVersion>
     <TreatWarningsAsErrors Condition="'$(Configuration)' == 'Release'">true</TreatWarningsAsErrors>
-    <TvAIrPluginSdkVersion>1.1.48</TvAIrPluginSdkVersion>
+    <TvAIrPluginSdkVersion>1.1.51</TvAIrPluginSdkVersion>
     <TvAIrPluginSdkAssemblyVersion>1.0.0.0</TvAIrPluginSdkAssemblyVersion>
-    <TvAIrPluginHostContractVersion>1.1.48</TvAIrPluginHostContractVersion>
+    <TvAIrPluginHostContractVersion>1.1.51</TvAIrPluginHostContractVersion>
     <TvAIrPublicContractName>release_contract</TvAIrPublicContractName>
     <TvAIrPluginHostContractName>plugin-host-foundation</TvAIrPluginHostContractName>
     <TvAIrPluginCompatibilityMajor>1</TvAIrPluginCompatibilityMajor>

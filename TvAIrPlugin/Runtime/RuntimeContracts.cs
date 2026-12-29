@@ -1,4 +1,4 @@
-﻿using TvAIrPlugin.Assets;
+using TvAIrPlugin.Assets;
 using TvAIrPlugin.Bridge;
 using TvAIrPlugin.Data;
 using TvAIrPlugin.Events;
@@ -75,6 +75,7 @@ public static class TvAirRuntimeBridgeMethods
     public const string DataOpenSnapshot = "data.openSnapshot";
     public const string DataReadSnapshot = "data.readSnapshot";
     public const string DataCloseSnapshot = "data.closeSnapshot";
+    public const string StorageGetIfChanged = "storage.getIfChanged";
     public const string StorageGet = "storage.get";
     public const string StorageImportJsonFileOnce = "storage.importJsonFileOnce";
     public const string StorageSet = "storage.set";

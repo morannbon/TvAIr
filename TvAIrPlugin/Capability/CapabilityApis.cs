@@ -533,10 +533,28 @@ public interface ITvAirRecordingsApi
     /// <summary>Returns terminal recording history. Active recording sessions are exposed only by ListActive().</summary>
     IReadOnlyList<TvAirRecordingHistoryDto> ListHistory(TvAirRecordingHistoryQueryDto? query = null);
     TvAirRecordingSessionDto? GetActiveByReservationId(string reservationId);
+
+    /// <summary>1.1.50. Finalized results independent of log visibility. Persist NextCursor only after
+    /// committing the page. On ResyncRequired rebuild a separate snapshot from null and replace atomically.
+    /// Requires ReadRecordingHistory and the ListHistory EPG permissions for details.</summary>
+    TvAirRecordingArchivePage ReadArchive(TvAirRecordingArchiveQuery? query = null)
+        => throw new NotSupportedException("Requires Host Contract 1.1.50.");
 }
+
+public sealed record TvAirRecordingArchiveQuery(string? Cursor = null, int Limit = 100, bool IncludeProgramDetails = false);
+
+public sealed record TvAirRecordingArchiveItem(TvAirRecordingResultDto Result,
+    string? Summary, string? Detail, string? ExtendedItems);
+
+/// <summary>Generation identifies the frozen upper boundary. HasMore is relative to this generation.
+/// A final cursor is also the checkpoint for polling later additions. Redelivery is possible.</summary>
+public sealed record TvAirRecordingArchivePage(string? Generation, string? NextCursor,
+    bool HasMore, bool ResyncRequired, IReadOnlyList<TvAirRecordingArchiveItem> Items);
 
 public sealed class TvAirRecordingHistoryQueryDto
 {
+    /// <summary>1.1.49. Opt in to the archived EPG text. Requires ReadRecordingHistory and either ReadProgramGuideProjection or ReadEpg.</summary>
+    public bool IncludeProgramDetails { get; init; }
     /// <summary>Inclusive lower overlap boundary. A row matches when End &gt;= From.</summary>
     public DateTimeOffset? From { get; init; }
     /// <summary>Exclusive upper overlap boundary. A row matches when Start &lt; To.</summary>
@@ -570,6 +588,10 @@ public sealed class TvAirRecordingSessionDto
 
 public sealed class TvAirRecordingHistoryDto
 {
+    /// <summary>1.1.49. Same format as TvAirProgramEventDto. Null if omitted, unknown or not recorded. Never reconstructed from live EPG.</summary>
+    public string? Summary { get; init; }
+    public string? Detail { get; init; }
+    public string? ExtendedItems { get; init; }
     public string ReservationId { get; init; } = string.Empty;
     public string RecordingId { get; init; } = string.Empty;
     public string ServiceName { get; init; } = string.Empty;
@@ -1677,6 +1699,9 @@ public sealed class TvAirToolWindowStateDto
 
 public interface ITvAirPluginStorageApi
 {
+    /// <summary>1.1.51. Check read permission even on cache hits. Fall back to ReadString if unsupported.</summary>
+    Storage.StorageReadResult<string> ReadStringIfChanged(string section, string key, string? token)
+        => new(Storage.StorageReadStatus.Failed, ErrorCode: Runtime.TvAirErrorCode.UnsupportedMethod);
     string? ReadString(string section, string key);
     void WriteString(string section, string key, string value);
     int? ReadInt(string section, string key);

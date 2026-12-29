@@ -2563,7 +2563,7 @@ WHERE id = $id
     private ReservationLifecycleTransitionResult TryCompleteRecordingStopCore(
         int id, long expectedDataVersion, ReservationStatus finalStatus, string? failureReason,
         Action<ReservationLifecycleTransitionResult>? recordCommitted, ContinuousChainFinalizationArtifact? artifact,
-        RecordingFailureCause failureCause)
+        RecordingFailureCause failureCause, TvAirRecordingResultDto? recovered = null)
     {
         if (finalStatus is not (ReservationStatus.Completed or ReservationStatus.Failed or ReservationStatus.Cancelled))
             return new(false, "invalid_final_status", id, ReservationStatus.Stopping, null, expectedDataVersion, expectedDataVersion, GetByIdPersisted(id));
@@ -2614,7 +2614,21 @@ WHERE id = $id
             || (!string.IsNullOrEmpty(artifact.RuntimeStatsPath) && !Path.IsPathFullyQualified(artifact.RuntimeStatsPath))))
             return new(false, "invalid_finalization_artifact", id, before.Status, before.Status, before.DataVersion, before.DataVersion, before);
 
-        var now = DateTime.Now;
+        var now = recovered?.ActualEndTime?.LocalDateTime ?? DateTime.Now;
+        if (recovered is not null)
+        {
+            using var stage = con.CreateCommand();
+            stage.Transaction = tx;
+            stage.CommandText = """
+                CREATE TABLE IF NOT EXISTS recording_stop_projection (
+                    reservation_id INTEGER PRIMARY KEY, version INTEGER NOT NULL, payload TEXT NOT NULL);
+                INSERT INTO recording_stop_projection VALUES ($id,$version,$payload);
+                """;
+            stage.Parameters.AddWithValue("$id", id);
+            stage.Parameters.AddWithValue("$version", expectedDataVersion + 1);
+            stage.Parameters.AddWithValue("$payload", JsonSerializer.Serialize(recovered));
+            stage.ExecuteNonQuery();
+        }
         // Immutable evidence for this exact terminal occurrence, committed with its lifecycle CAS.
         // It is not a new allocation request and does not itself authorize later replay.
         var receiptJson = artifact is null ? null : JsonSerializer.Serialize(new

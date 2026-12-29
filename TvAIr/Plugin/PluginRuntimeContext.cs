@@ -1,4 +1,4 @@
-﻿using System.Collections.Concurrent;
+using System.Collections.Concurrent;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
@@ -681,6 +681,10 @@ internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDispos
             TvAirRuntimeBridgeMethods.VideoOverlayGetScene,
             (request, _) => Task.FromResult(VideoOverlay.Scenes.Get(request.SceneInstanceId)),
             requiredCapability: TvAirRuntimeCapabilities.VideoOverlayRead);
+        _bridgeManager.Register<ConditionalStorageRequest, StorageReadResult<PluginStorageEntry>>(
+            TvAirRuntimeBridgeMethods.StorageGetIfChanged,
+            (request, _) => Task.FromResult(Storage.GetIfChanged(request.Namespace, request.Key, request.Token)),
+            requiredCapability: TvAirRuntimeCapabilities.StorageRead);
         _bridgeManager.Register<StorageGetBridgeRequest, TvAirOperationResult<PluginStorageEntry>>(
             TvAirRuntimeBridgeMethods.StorageGet,
             (request, _) => Task.FromResult(Storage.Get(request.Namespace, request.Key)),
@@ -735,6 +739,7 @@ internal sealed class PluginRuntimeContext : ITvAirPluginRuntimeContext, IDispos
     private sealed record AssetDescribeBridgeRequest(string LogicalPath);
     private sealed record NotificationCloseBridgeRequest(string NotificationInstanceId, long? ExpectedRevision = null);
     private sealed record NotificationListBridgeRequest(bool IncludeClosed = false);
+    private sealed record ConditionalStorageRequest(string Namespace, string Key, string? Token);
     private sealed record StorageGetBridgeRequest(string Namespace, string Key);
     private sealed record StorageSetBridgeRequest(string Namespace, string Key, object? Value, long? ExpectedRevision);
     private sealed record StorageImportJsonFileOnceBridgeRequest(string Namespace, string Key, string LegacyFileName);

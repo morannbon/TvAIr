@@ -329,6 +329,7 @@ private readonly ReservationStore _store;
         // 起動時に Recording のまま残った予約は「録画途中でTvAIr/PCが止まった残骸」として精査する。
         // Recording のまま予約一覧へ残すことは禁止。既存部分ファイルを保護し、終了前なら別予約として復旧録画を再投入する。
         // 復旧録画は同じTVTest命名規則を使い、既存ファイルと衝突した場合は MakeUniqueRecordingPath の (1)/(2) で別ファイル化する。
+        RecoverReleasedStops();
         var staleRecording = _store.GetByStatus(ReservationStatus.Recording).ToList();
         if (staleRecording.Count > 0)
         {
@@ -2380,6 +2381,7 @@ private readonly ReservationStore _store;
 
         // 1b. 録画中セッションの終了チェック
         await CheckSessionEndsAsync(now);
+        if (_retryReleasedStops && Environment.TickCount64 >= _nextReleasedStopCheck) RecoverReleasedStops();
         ConfirmSharedChainPreRecords();
         RestoreActiveRecordingStatusesBeforeDecision(now, "tick_after_session_end");
 
@@ -3520,6 +3522,17 @@ private readonly ReservationStore _store;
 
     private async Task<bool> ConvergeRecordingStartOwnerResultAsync(int reservationId, bool coreResult, string ownerId)
     {
+        bool KeepOwnedStart(Reservation current)
+        {
+            if (!TryResolveLiveStartingWorker(current, out var kind, out var pid, out var tuner))
+                return false;
+
+            _log.Add("REC_START_OWNER_EXIT", $"R{reservationId}",
+                $"result=LIVE_RUNTIME_OWNED ownerId={ownerId} ownerKind={kind} pid={pid} tuner={LogTextContract.TrimOrDash(tuner)} " +
+                $"coreResult={coreResult} resolvedResult=False action=keep_starting_no_rollback rule=recording_start_owner_exit_contract");
+            return true;
+        }
+
         var latest = _store.GetById(reservationId);
         RecordingSession? session;
         lock (_sessionGate)
@@ -3628,7 +3641,7 @@ private readonly ReservationStore _store;
                 if (cleanup.WorkerIdentityGone)
                 {
                     var afterAbort = _store.GetById(reservationId);
-                    if (afterAbort?.Status == ReservationStatus.Starting)
+                    if (afterAbort?.Status == ReservationStatus.Starting && !KeepOwnedStart(afterAbort))
                         _store.TryRollbackRecordingStart(reservationId, afterAbort.DataVersion);
                 }
                 _forceAllocationReevaluate = true;
@@ -3652,6 +3665,10 @@ private readonly ReservationStore _store;
                     return false;
             }
 
+            // 共有録画の後続は境界処理だけがRecordingへ昇格させる。
+            if (KeepOwnedStart(latest))
+                return false;
+
             var rollback = _store.TryRollbackRecordingStart(reservationId, latest.DataVersion);
             _forceAllocationReevaluate = true;
             _log.Add("REC_START_OWNER_EXIT", $"R{reservationId}",
@@ -3671,18 +3688,15 @@ private readonly ReservationStore _store;
         if (latest?.Status != ReservationStatus.Starting)
             return;
 
-        RecordingSession? session;
-        lock (_sessionGate)
-            _activeSessions.TryGetValue(reservationId, out session);
-        if (session is not null && IsOwnedRecordingWorkerAlive(session))
+        if (TryResolveLiveStartingWorker(latest, out var ownerKind, out var ownerPid, out var ownerTuner))
         {
             // START_EXCEPTION_WORKER_PRESERVATION_INVARIANT:
             // worker起動後のCancellation/例外でcatch側がStartingをScheduled/Failedへ戻すと、
             // 実worker・leaseとDB状態が分裂する。状態変更はowner終了収束へ委ねる。
             _forceAllocationReevaluate = true;
             _log.Add("REC_START_EXCEPTION_SETTLE", $"R{reservationId}",
-                $"result=DEFER_TO_OWNER_EXIT reason={LogTextContract.TrimOrDash(reason)} workerActive=True pid={session.ProcessId} " +
-                $"tuner={LogTextContract.TrimOrDash(session.Lease.Name)} action=preserve_starting_until_existing_worker_converges " +
+                $"result=DEFER_TO_OWNER_EXIT reason={LogTextContract.TrimOrDash(reason)} workerActive=True ownerKind={ownerKind} pid={ownerPid} " +
+                $"tuner={LogTextContract.TrimOrDash(ownerTuner)} action=preserve_starting_until_existing_worker_converges " +
                 "rule=recording_lifecycle_cas_contract");
             return;
         }
@@ -6852,7 +6866,7 @@ private readonly ReservationStore _store;
         catch { }
         RecordingResultUpsertOutcome? upsert = null;
         beforeExternalPublication?.Invoke();
-        try { upsert = _recordingResultPublication.StageAndStore(committed,result,termination); } catch { }
+        try { upsert = _recordingResultPublication.StageAndStore(committed,result,termination,program); } catch { }
         if (upsert is null) return false; // Keep the committed receipt and artifacts for projection retry.
         if (upsert == RecordingResultUpsertOutcome.AppliedNewFinalized)
         {
@@ -7332,17 +7346,23 @@ private readonly ReservationStore _store;
 
     private bool TryResolveLiveStartingRuntimeOwner(Reservation reservation, out string ownerKind, out int ownerPid, out string ownerTuner)
     {
-        ownerKind = "none";
-        ownerPid = 0;
-        ownerTuner = string.Empty;
-
         if (_recordingStartInProgress.TryGetValue(reservation.Id, out var startOwner))
         {
             ownerKind = "start_singleflight";
             ownerPid = startOwner.ProcessId;
+            ownerTuner = string.Empty;
             return true;
         }
 
+        return TryResolveLiveStartingWorker(reservation, out ownerKind, out ownerPid, out ownerTuner);
+    }
+
+    // 開始処理の終了時には自分自身の開始要求がまだ残っている。実際のWorkerだけを照合する。
+    private bool TryResolveLiveStartingWorker(Reservation reservation, out string ownerKind, out int ownerPid, out string ownerTuner)
+    {
+        ownerKind = "none";
+        ownerPid = 0;
+        ownerTuner = string.Empty;
         RecordingSession? directSession;
         RecordingSession[] sessions;
         lock (_sessionGate)
@@ -7359,13 +7379,13 @@ private readonly ReservationStore _store;
             return true;
         }
 
-        if (IsChainContinuation(reservation))
+        if (reservation.UserChainPreviousId.HasValue && IsChainContinuation(reservation))
         {
             foreach (var session in sessions)
             {
                 if (!session.IsSharedChainCapture || !IsOwnedRecordingWorkerAlive(session))
                     continue;
-                if (session.ChainControl is null || !session.ChainControl.TryGetSegment(reservation.Id, out _))
+                if (session.ChainControl is null || !session.ChainControl.TryGetSegment(reservation.Id, out var segment) || !segment.Enabled)
                     continue;
 
                 ownerKind = "shared_capture_segment";
@@ -8600,6 +8620,24 @@ private readonly ReservationStore _store;
         }
     }
 
+    private bool _retryReleasedStops;
+    private long _nextReleasedStopCheck;
+    private void RecoverReleasedStops()
+    {
+        _nextReleasedStopCheck = Environment.TickCount64 + 30000;
+        try
+        {
+            _retryReleasedStops = _store.RecoverReleasedStops(_recordingResultPublication,
+                (result, evidence) => _userEvents.EnrichRecordingResult(result, evidence.ToDetails()),
+                id => { lock (_sessionGate) return _activeSessions.ContainsKey(id) || _recordingStartInProgress.ContainsKey(id); });
+        }
+        catch (Exception ex)
+        {
+            _retryReleasedStops = true;
+            _log.Add("REC_STOP_RECOVERY", "Retry", $"result=PENDING error={ex.GetType().Name}");
+        }
+    }
+
     private async Task StopSessionAsync(
         RecordingSession session,
         ReservationStatus finalStatus,
@@ -8716,7 +8754,8 @@ private readonly ReservationStore _store;
                     LastObservedFileSize = session.LastObservedRecordingFileBytes,
                     StopRequestedAt = DateTime.Now
                 };
-                var lifecycleReservation = _store.GetById(rid);
+                // Stop retries must read the persisted claim, never the two-minute UI projection.
+                var lifecycleReservation = _store.ReadStopLifecycle(rid);
                 if (preserveRecordingLifecycleForRecovery)
                 {
                     _log.Add("REC_STOP_DECISION", $"R{rid}",
@@ -8925,6 +8964,7 @@ private readonly ReservationStore _store;
                 }
 
                 var finalizedReservation = verifyReservation ?? stopReservation ?? _store.GetById(rid);
+                ProjectedProgramEvent? finalizedProgram = null;
                 TvAirRecordingResultDto? finalizedResultDto = null;
                 if (finalizedReservation is not null)
                 {
@@ -8936,7 +8976,7 @@ private readonly ReservationStore _store;
                     bool? fileCreated = string.IsNullOrWhiteSpace(session.RecordingFilePath)
                         ? null
                         : File.Exists(session.RecordingFilePath);
-                    var finalizedProgram = finalizedReservation.EventId == 0
+                    finalizedProgram = finalizedReservation.EventId == 0
                         ? null
                         : _programEvents.GetByEventKey(finalizedReservation.NetworkId, finalizedReservation.TransportStreamId, finalizedReservation.ServiceId, finalizedReservation.EventId);
                     var resultDto = new TvAirRecordingResultDto
@@ -9061,7 +9101,7 @@ private readonly ReservationStore _store;
                     RecordingResultUpsertOutcome? recordingResultOutcome = null;
                     try
                     {
-                        recordingResultOutcome = _recordingResultPublication.StageAndStore(committedReservation,finalizedResultDto,terminationEvidence);
+                        recordingResultOutcome = _recordingResultPublication.StageAndStore(committedReservation,finalizedResultDto,terminationEvidence,finalizedProgram);
                         _log.Add("REC_STOP_RESULT_PROJECTION", $"R{rid}",
                             $"target=RecordingResultStore result={recordingResultOutcome.Value} terminalStatusCommitted=True finalStatus={finalStatus} rule=recording_result_projection_contract");
                     }
@@ -9378,7 +9418,7 @@ private readonly ReservationStore _store;
         RecordingResultUpsertOutcome? recordingResultOutcome = null;
         try
         {
-            recordingResultOutcome = _recordingResultPublication.StageAndStore(reservation,result,evidence);
+            recordingResultOutcome = _recordingResultPublication.StageAndStore(reservation,result,evidence,fallbackProgram);
             _log.Add("REC_STOP_EXCEPTION_RESULT", $"R{rid}",
                 $"target=RecordingResultStore result={recordingResultOutcome.Value} rule=recording_result_projection_contract");
         }

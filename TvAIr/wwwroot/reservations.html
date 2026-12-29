@@ -5,28 +5,28 @@
 <meta charset="utf-8"/>
 <meta content="width=device-width,initial-scale=1" name="viewport"/>
 <title>予約リスト — TvAIr</title>
-<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713"/>
-<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.4&amp;icon=official713"/>
+<link rel="icon" type="image/x-icon" href="/favicon.ico?v=1.3.5&amp;icon=official713"/>
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico?v=1.3.5&amp;icon=official713"/>
 
-<link href="/tvair-ui-foundation.css?v=1.3.4" rel="stylesheet"/>
-<link href="/tvair-theme-contract.css?v=1.3.4" rel="stylesheet"/>
-<link href="/tvair-ui-modules.css?v=1.3.4" rel="stylesheet"/>
-<link href="/tvair-list-module.css?v=1.3.4&amp;choice=753" rel="stylesheet"/>
-<link href="/tvair-reservations.css?v=1.3.4" rel="stylesheet"/>
-<link href="/tvair-user-log.css?v=1.3.4" rel="stylesheet"/>
-<link href="/tvair-notification.css?v=1.3.4" rel="stylesheet"/>
-<link href="/tvair-settings-host.css?v=1.3.4" rel="stylesheet"/>
+<link href="/tvair-ui-foundation.css?v=1.3.5" rel="stylesheet"/>
+<link href="/tvair-theme-contract.css?v=1.3.5" rel="stylesheet"/>
+<link href="/tvair-ui-modules.css?v=1.3.5" rel="stylesheet"/>
+<link href="/tvair-list-module.css?v=1.3.5&amp;choice=753" rel="stylesheet"/>
+<link href="/tvair-reservations.css?v=1.3.5" rel="stylesheet"/>
+<link href="/tvair-user-log.css?v=1.3.5" rel="stylesheet"/>
+<link href="/tvair-notification.css?v=1.3.5" rel="stylesheet"/>
+<link href="/tvair-settings-host.css?v=1.3.5" rel="stylesheet"/>
 
-<link href="/tvair-reservation-choices.css?v=1.3.4" rel="stylesheet"/>
-<script src="/tvair-reservation-choices.js?v=1.3.4&amp;layout=753"></script>
-<script src="/tvair-theme.js?v=1.3.4"></script>
-<script src="/tvair-page-view-state.js?v=1.3.4"></script>
-<script src="/tvair-action-button-state.js?v=1.3.4"></script>
-<script src="/tvair-reservation-cancel-request.js?v=1.3.4"></script>
-<script src="/tvair-reservation-action-state.js?v=1.3.4"></script>
-<script src="/tvair-program-time-action.js?v=1.3.4"></script>
-<script src="/genre-shared.js?v=1.3.4"></script>
-<script src="/tvair-user-log.js?v=1.3.4"></script>
+<link href="/tvair-reservation-choices.css?v=1.3.5" rel="stylesheet"/>
+<script src="/tvair-reservation-choices.js?v=1.3.5&amp;layout=753"></script>
+<script src="/tvair-theme.js?v=1.3.5"></script>
+<script src="/tvair-page-view-state.js?v=1.3.5"></script>
+<script src="/tvair-action-button-state.js?v=1.3.5"></script>
+<script src="/tvair-reservation-cancel-request.js?v=1.3.5"></script>
+<script src="/tvair-reservation-action-state.js?v=1.3.5"></script>
+<script src="/tvair-program-time-action.js?v=1.3.5"></script>
+<script src="/genre-shared.js?v=1.3.5"></script>
+<script src="/tvair-user-log.js?v=1.3.5"></script>
 
 
 
@@ -1255,6 +1255,7 @@ function normalizeReservationFamilySemanticRows(root){
 }
 
 function renderSpecialGroups(){
+  resetTitleMarquee();
   const tableWrap = document.getElementById('table-wrap');
   const keywordWrap = document.getElementById('keyword-wrap');
   tableWrap.style.display = 'none';
@@ -1300,7 +1301,7 @@ function renderSpecialGroups(){
           <td class="col-date tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="date-metadata">${fmtDate(r.start)}</td>
           <td class="col-time tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="time-metadata">${fmtTime(r.start, r.end)}</td>
           <td class="col-ch tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="service-metadata">${esc(getDisplayServiceName(r))}</td>
-          <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="title-data">${esc(r.titleDisplay || r.title || '')}</td>
+          <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="title-data">${reservationTitleMarkup(esc(r.titleDisplay || r.title || ''))}</td>
           <td class="col-action tvair-reservation-action-cell" data-cell-role="reservation-action"><div class="reservation-action-slot">${actionBtn}</div></td>
         </tr>`;
       }
@@ -1313,7 +1314,7 @@ function renderSpecialGroups(){
         <td class="col-date tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="date-metadata">${row.dateText}</td>
         <td class="col-time tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="time-metadata">${row.timeText}</td>
         <td class="col-ch tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="service-metadata">${row.serviceText}</td>
-        <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="title-data">${row.titleText}</td>
+        <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="title-data">${reservationTitleMarkup(row.titleText)}</td>
         <td class="col-status tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="source-metadata"><span class="source-label" data-state-role="source-label">${row.sourceText}</span></td>
       </tr>`;
     }).join('');
@@ -1439,7 +1440,7 @@ function renderKeywordGroups(){
         <td class="col-date tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="date-metadata">${row.dateText}</td>
         <td class="col-time tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="time-metadata">${row.timeText}</td>
         <td class="col-ch tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="service-metadata">${row.serviceText}</td>
-        <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="title-data">${row.titleText}</td>
+        <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="title-data">${reservationTitleMarkup(row.titleText)}</td>
         <td class="col-status tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="source-metadata"><span class="source-label" data-state-role="source-label">${row.sourceText}</span></td>
       </tr>`;
     }).join('');
@@ -1500,7 +1501,55 @@ function updateReservationTableStructure(){
   }
 }
 
+function reservationTitleMarkup(escapedTitle){
+  return `<span class="reservation-title-scroll"><span class="reservation-title-track">${escapedTitle}</span></span>`;
+}
+
+function installTitleMarquee(body){
+  let active = null;
+  let motion = null;
+  const observer = new ResizeObserver(() => {
+    if(!active || !active.isConnected) return reset();
+    motion?.cancel();
+    motion = null;
+    const track = active.firstElementChild;
+    const distance = track.getBoundingClientRect().width - active.getBoundingClientRect().width;
+    if(distance <= 0 || !active.clientWidth) return;
+    // Keep a whole device-pixel stride at 60 Hz without rounding the title width.
+    const scale = window.devicePixelRatio || 1;
+    const pixelsPerTick = Math.max(1, Math.round(42 * scale / 60));
+    const travel = distance * scale * 1000 / (60 * pixelsPerTick);
+    const duration = travel + 1800;
+    motion = track.animate([
+      {transform:'translate3d(0,0,0)', offset:0},
+      {transform:'translate3d(0,0,0)', offset:600/duration},
+      {transform:'translate3d(-' + distance + 'px,0,0)', offset:(600+travel)/duration},
+      {transform:'translate3d(-' + distance + 'px,0,0)', offset:1}
+    ], {duration, iterations:Infinity});
+  });
+  function reset(){
+    observer.disconnect();
+    motion?.cancel();
+    motion = null;
+    active = null;
+  }
+  body.addEventListener('mouseover', event => {
+    const cell = event.target.closest('td.col-title');
+    const text = cell?.querySelector('.reservation-title-scroll');
+    if(!text || active === text) return;
+    reset();
+    active = text;
+    observer.observe(text);
+  });
+  body.addEventListener('mouseout', event => {
+    if(active && !active.parentElement?.contains(event.relatedTarget)) reset();
+  });
+  return reset;
+}
+const resetTitleMarquee = installTitleMarquee(document.getElementById('content-inner'));
+
 function render(){
+  resetTitleMarquee();
   applyReservationListRole();
   updateLogActionHost();
   updateReservationTableStructure();
@@ -1619,7 +1668,7 @@ function render(){
       <td class="col-date tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="date-metadata">${row.dateText}</td>
       <td class="col-time tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="time-metadata">${row.timeText}</td>
       <td class="col-ch tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="service-metadata">${row.serviceText}</td>
-      <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell ${titleClass}" data-cell-role="title-data">${row.titleText}</td>
+      <td class="col-title tvair-genre-list-text-cell tvair-reservation-list-text-cell ${titleClass}" data-cell-role="title-data">${reservationTitleMarkup(row.titleText)}</td>
       <td class="col-status tvair-genre-list-text-cell tvair-reservation-list-text-cell" data-cell-role="source-metadata"><span class="source-label" data-state-role="source-label">${row.sourceText}</span></td>
       <td class="col-action tvair-reservation-action-cell" data-cell-role="reservation-action"><div class="reservation-action-slot">${actionBtn}</div></td>
     </tr>`;
@@ -1951,12 +2000,13 @@ document.addEventListener('DOMContentLoaded', ()=>{
 });
 
 </script>
-<script src="/tvair-notification.js?v=1.3.4"></script>
-<script src="/tvair-epg-run-contract.js?v=1.3.4"></script>
-<script src="/tvair-settings-host.js?v=1.3.4"></script>
-<script src="/tvair-menu-spine.js?v=1.3.4"></script>
+<script src="/tvair-notification.js?v=1.3.5"></script>
+<script src="/tvair-epg-run-contract.js?v=1.3.5"></script>
+<script src="/tvair-settings-host.js?v=1.3.5"></script>
+<script src="/tvair-menu-spine.js?v=1.3.5"></script>
 </body>
 </html>
+
 
 
 

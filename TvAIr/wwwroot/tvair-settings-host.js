@@ -143,8 +143,9 @@
 
   connectCommitStream();
 
-  window.TvAIrSettingsHost={version:'1.3.4',open,close,contract:'shared-non-navigating-settings-host'};
+  window.TvAIrSettingsHost={version:'1.3.5',open,close,contract:'shared-non-navigating-settings-host'};
 })();
+
 
 
 

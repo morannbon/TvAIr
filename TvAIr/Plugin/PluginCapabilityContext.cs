@@ -768,10 +768,21 @@ internal sealed partial class PluginCapabilityContext : ITvAirPluginContext
                 .ToList();
         }
 
+        public TvAirRecordingArchivePage ReadArchive(TvAirRecordingArchiveQuery? query = null)
+        {
+            permissions.Require(nameof(RecordingsApi), PluginPermission.ReadRecordingHistory);
+            query ??= new();
+            if (query.IncludeProgramDetails)
+                permissions.Require(nameof(RecordingsApi), PluginPermission.ReadProgramGuideProjection, PluginPermission.ReadEpg);
+            return recordingResults.ReadArchive(query);
+        }
+
         public IReadOnlyList<TvAirRecordingHistoryDto> ListHistory(TvAirRecordingHistoryQueryDto? query = null)
         {
             permissions.Require(nameof(RecordingsApi), PluginPermission.ReadRecordingHistory);
             query ??= new TvAirRecordingHistoryQueryDto();
+            if (query.IncludeProgramDetails)
+                permissions.Require(nameof(RecordingsApi), PluginPermission.ReadProgramGuideProjection, PluginPermission.ReadEpg);
             IEnumerable<Reservation> rows = readModels.GetReservations()
                 .Where(IsTerminalReservationHistoryRow);
             if (!query.IncludeSystemEntries) rows = rows.Where(r => r.Source != ReservationSource.Epg);
@@ -789,8 +800,12 @@ internal sealed partial class PluginCapabilityContext : ITvAirPluginContext
                 var reservationId = FormatReservationId(r.Id);
                 var metadata = ResolveRecordingProgramMetadata(readModels, recordingResults, r);
                 var result = metadata.Result;
+                var archived = query.IncludeProgramDetails ? recordingResults.GetProgramText(result, r) : null;
                 return new TvAirRecordingHistoryDto
                 {
+                    Summary = archived?.Summary,
+                    Detail = archived?.Detail,
+                    ExtendedItems = archived?.ExtendedItems,
                     ReservationId = reservationId,
                     ServiceName = readModels.ResolveCurrentServiceName(r),
                     ProgramTitle = r.Title,
@@ -2713,6 +2728,13 @@ internal sealed partial class PluginCapabilityContext : ITvAirPluginContext
         {
             _storage = storage;
             _permissions = permissions;
+        }
+
+        public TvAIrPlugin.Storage.StorageReadResult<string> ReadStringIfChanged(string section, string key, string? token)
+        {
+            _permissions.Require(nameof(PluginStorageApi), PluginPermission.ReadPluginStorage, PluginPermission.UsePluginStorage);
+            var read = _storage.GetIfChanged(NormalizeSection(section), NormalizeKey(key), token);
+            return new(read.Status, read.Value is null ? null : ToStringValue(read.Value.Value), read.Token, read.ErrorCode);
         }
 
         public string? ReadString(string section, string key)

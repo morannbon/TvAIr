@@ -23,12 +23,13 @@ public sealed class RecordingResultPublicationService(
         return local;
     }
     public RecordingResultUpsertOutcome StageAndStore(Reservation reservation,
-        TvAirRecordingResultDto result,RecordingTerminationEvidence evidence)
+        TvAirRecordingResultDto result,RecordingTerminationEvidence evidence,
+        TvAIr.Epg.Projection.ProjectedProgramEvent? program = null)
     {
         // Commit termination evidence before the background publisher can observe this result.
         // A failed save still stages delivery; a crash between save and staging is recovered
         // from the file catalog and the persisted recording result.
-        try { return recordingResults.Upsert(result,evidence); }
+        try { return recordingResults.Upsert(result,evidence,RecordedProgramText.Capture(reservation,result,program)); }
         finally
         {
         recordingResults.Files.StageFinalizedEvent(CreateEvent(reservation,result,store.GetReservationPluginBindings(reservation.Id)));
